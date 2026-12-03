@@ -19,6 +19,9 @@ from openpilot.common.model_download import copy_download, notify
 # Plain kernels retain their build metadata. The loader uses the tinygrad submodule
 # paired with sunnypilot modeld_v2 at abada631, which reads both catalog generations.
 LAT2V = 'lat2v'
+ETCW = 'sunny-28-24-b42fec8f40'
+ETCW_REVISION = 2
+ETCW_CHOICE = f'{ETCW}-r{ETCW_REVISION}'
 LAT2V_NAME = 'lat2v (Nvidia)'
 LAT2V_PARK_MESSAGES = {
   'forced_offroad': 'Waiting for confirmed Park, standstill and inactive controls.',
@@ -36,9 +39,16 @@ WARPS = {
 }
 
 
+def versioned_label(label, revision):
+  family, separator, attribution = label.partition('(')
+  return f'{family.rstrip()}-{revision}{separator}{attribution}'
+
+
 @lru_cache(maxsize=1)
 def catalog():
-  return json.loads((library.DIRECTORY / 'sunnypilot.json').read_bytes())
+  entries = json.loads((library.DIRECTORY / 'sunnypilot.json').read_bytes())
+  entries[ETCW_CHOICE] = {**entries[ETCW], 'name': versioned_label(LAT2V_NAME, ETCW_REVISION), 'source_key': ETCW}
+  return entries
 
 
 def directory():
@@ -125,7 +135,7 @@ def key_for(big, boot=False):
   selection = prefs(boot)
   if big and not boot and lat2v_request(selection):
     return LAT2V
-  key = selection.get('big' if big else 'small')
+  key = selection.get('drive_big', selection.get('big')) if big and boot else selection.get('big' if big else 'small')
   if big and key == LAT2V:
     return key
   return key if isinstance(key, str) and catalog().get(key, {}).get('big') is big else None
@@ -175,6 +185,8 @@ def lat2v_install_status(park_block):
     result['previous_state' if park_block else 'state'] = 'verifying_gpu'
   result['progress'] = {'phase': progress.get('phase', 'installing'), 'file': progress.get('text', ''),
                         'received': progress.get('received', 0), 'total': progress.get('total')}
+  if progress.get('step') == 'verify' and progress.get('stage'):
+    result['progress'].update({k: progress[k] for k in ('stage', 'completed', 'count') if k in progress})
   return result
 
 
@@ -182,15 +194,19 @@ def queue_lat2v():
   from openpilot.selfdrive.alpamayo.install import ready
   with library.library_lock():
     selection = prefs()
+    # An explicit choice of lat2v requests its eGPU planner. Apply the role
+    # together with the selection; later manual role changes still take precedence.
+    prefer_external = selection.get('primary') != 'auto'
     if ready():
-      if 'lat2v_install' in selection or selection.get('big') != LAT2V:
+      if prefer_external or 'lat2v_install' in selection or selection.get('big') != LAT2V:
         selection.pop('lat2v_install', None)
-        library.atomic_json(directory() / 'selection.json', {**selection, 'big': LAT2V})
+        library.atomic_json(directory() / 'selection.json', {**selection, 'big': LAT2V, 'primary': 'auto'})
       return {}
     request = lat2v_request(selection)
     if not request or request['state'] == 'failed':
       request = {'id': uuid.uuid4().hex, 'state': 'queued'}
-      library.atomic_json(directory() / 'selection.json', {**selection, 'lat2v_install': request})
+    if prefer_external or selection.get('lat2v_install') != request:
+      library.atomic_json(directory() / 'selection.json', {**selection, 'lat2v_install': request, 'primary': 'auto'})
     return request
 
 
@@ -202,7 +218,7 @@ def cancel_lat2v_request():
 
 
 def update_lat2v_request(request_id, state, detail='', *, verified=None, inventory=None):
-  """Publish progress or commit the qualified next-boot model only for the current choice."""
+  """Publish progress or commit the installed next-boot model only for the current choice."""
   with library.library_lock():
     selection = prefs()
     current = lat2v_request(selection)
@@ -241,6 +257,11 @@ def warp_url(sha, size):
 
 
 def select(big, key, offroad, progress=None):
+  prepare_catalog_model(big, key, offroad, progress)
+  save('big' if big else 'small', key)
+
+
+def prepare_catalog_model(big, key, offroad, progress=None):
   entry = catalog()[key]
   if entry['big'] != big or not offroad():
     raise ValueError('Park before selecting a model')
@@ -255,26 +276,42 @@ def select(big, key, offroad, progress=None):
   download(entry['url'], entry['sha256'], model_file(key), offroad, 3 << 30, progress, entry['name'])
   if not offroad():
     raise ValueError('Park before selecting a model')
-  save('big' if big else 'small', key)
 
 
 _choice_lock = threading.Lock()
+_installer_lock = threading.Lock()
 
 
 @contextmanager
-def choice_lock():
-  """Admit one model change across native UI and web processes, without queuing a stale choice."""
-  if not _choice_lock.acquire(blocking=False):
+def _model_lock(lock, filename, blocking):
+  if not lock.acquire(blocking=blocking):
     raise BlockingIOError('Another model selection is in progress')
   try:
+    path = directory() / filename
+    try:
+      safe = path.resolve() == library.storage().resolve() / 'sunnypilot' / filename
+    except (OSError, RuntimeError):
+      safe = False
+    if not safe:
+      raise ValueError('Invalid model lock path')
     directory().mkdir(parents=True, exist_ok=True)
-    with (directory() / '.choice.lock').open('a') as handle:
+    with path.open('a') as handle:
       if os.name == 'posix':
         import fcntl
-        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(handle, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
       yield
   finally:
-    _choice_lock.release()
+    lock.release()
+
+
+def choice_lock():
+  """Admit one model change across native UI and web without queuing a stale choice."""
+  return _model_lock(_choice_lock, '.choice.lock', False)
+
+
+def installer_lock(*, blocking):
+  # A selection may cancel the asynchronous worker before its last file write.
+  return _model_lock(_installer_lock, '.installer.lock', blocking)
 
 
 def model_items():
@@ -310,7 +347,59 @@ def lat2v_install_requested(started, params, _CP):
   if started:
     return False
   request = lat2v_request()
-  return bool(request and request['state'] != 'failed' and lat2v_supported() and lat2v_park_block(params) is None)
+  return bool((request or etcw_prepare_needed()) and lat2v_supported() and lat2v_park_block(params) is None)
+
+
+def etcw_cached():
+  cache = library.read_json(directory() / 'etcw-ready.json')
+  try:
+    return (cache.get('sha256') == catalog()[ETCW]['sha256'] and
+            cache.get('mtime_ns') == model_file(ETCW).stat().st_mtime_ns and
+            (runtime() / 'tinygrad/__init__.py').is_file() and
+            all((warp_directory() / name).is_file() for name in WARPS if name.startswith('big_')))
+  except OSError:
+    return False
+
+
+def etcw_prepare_needed():
+  return key_for(True) == LAT2V and not internal_primary() and not etcw_cached()
+
+
+def choose_drive_fallback():
+  """Choose once before drive processes start; never swap GPU workers mid-drive."""
+  if prefs(True).get('big') != LAT2V:
+    return
+  with library.library_lock():
+    boot = prefs(True)
+    if boot.get('big') != LAT2V or internal_primary(True):
+      return
+    failure = library.read_json(directory() / 'load-status.json')
+    token = failure.get('lat2v_failure_ns') if failure.get('True') == LAT2V else None
+    if token and token != failure.get('consumed_failure') and etcw_cached():
+      boot['drive_big'] = ETCW
+      library.atomic_json(directory() / 'load-status.json', {**failure, 'consumed_failure': token})
+    elif not boot.pop('drive_big', None):
+      return
+    library.atomic_json(directory() / 'boot.json', boot)
+  _lat2v_session_ready.cache_clear()
+
+
+@lru_cache(maxsize=1)
+def _lat2v_session_ready():
+  from openpilot.selfdrive.alpamayo.install import ready
+  return key_for(True, boot=True) == LAT2V and not internal_primary(boot=True) and lat2v_supported() and ready()
+
+
+def lat2v_enabled(started, _params, CP):
+  if not started:
+    # A parked install can complete between drives on the same boot.
+    _lat2v_session_ready.cache_clear()
+    return False
+  if CP.notCar or not _lat2v_session_ready():
+    return False
+  from openpilot.system.hardware.usbgpu import get_usbgpu_device
+  bridge = get_usbgpu_device()
+  return bridge is not None and bridge.speed_mbps >= 5000
 
 
 def choose_model(big, key, offroad, progress=None, *, params=None):
@@ -352,23 +441,26 @@ def freeze_boot():
       selection = prefs()
       pending = lat2v_request(selection)
       if pending or selection.get('big') == LAT2V:
-        from openpilot.selfdrive.alpamayo.install import complete, ready
+        from openpilot.selfdrive.alpamayo.install import ready
         supported = lat2v_supported()
-        qualified = supported and ready()
-        if pending and qualified:
+        installed = supported and ready()
+        if pending and installed:
           selection.pop('lat2v_install')
           selection['big'] = LAT2V
           library.atomic_json(directory() / 'selection.json', selection)
-        elif supported and pending.get('state') == 'failed' and not complete():
-          # A failed replay applies to the old package. Resume the same user
-          # request when an updated runtime needs installing on the next boot.
+        elif supported and pending.get('state') in ('failed', 'waiting_recordings', 'waiting_egpu'):
+          # Older releases waited for a GPU replay. Resume the original selection as a package install.
           selection['lat2v_install'] = {'id': pending['id'], 'state': 'queued'}
           library.atomic_json(directory() / 'selection.json', selection)
-        elif supported and not pending and not qualified:
+        elif supported and not pending and not installed:
           selection['lat2v_install'] = {'id': uuid.uuid4().hex, 'state': 'queued'}
           library.atomic_json(directory() / 'selection.json', selection)
-        if not qualified and selection.get('big') == LAT2V:
-          selection.pop('big')  # Only the selection file keeps the choice pending requalification.
+        # Freeze the requested model, not the state of the parked installer. A missing
+        # big key selects the independent legacy eGPU catalog (often N16).
+        if supported:
+          selection['big'] = LAT2V
+        elif selection.get('big') == LAT2V:
+          selection.pop('big')
       selection.pop('lat2v_install', None)
       library.atomic_json(directory() / 'boot.json', {**selection, 'boot': library.boot_id()})
 
@@ -391,6 +483,8 @@ def mark_load(big, failed):
       state = library.read_json(path)
       if state.get('boot') != library.boot_id():
         state = {'boot': library.boot_id()}
+      if big and failed == LAT2V:
+        state['lat2v_failure_ns'] = time.time_ns()
       library.atomic_json(path, {**state, str(big): failed})
   except OSError:
     pass

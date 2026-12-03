@@ -1,4 +1,5 @@
 from opendbc.car.hyundai.lighting import classic_lighting_state
+from opendbc.car.common.display_lamps import brake_lamp_state, fresh_lamp_signals
 from collections import deque
 import copy
 import math
@@ -13,10 +14,10 @@ from opendbc.car.hyundai.hyundaicanfd import CanBus, _fresh_cluster_rx
 from opendbc.car.hyundai.navi_speedcam import SpeedcamPolicy
 from opendbc.car.hyundai.section_average import DISTANCE_SCALE as SECTION_DISTANCE_SCALE, SectionAverage
 from opendbc.car.hyundai.steering_touch import HyundaiSteeringTouch
-from opendbc.car.hyundai.rear_gap import tbt_bsd_inputs
+from opendbc.car.hyundai.rear_gap import set_display_rear_slots, tbt_bsd_inputs
 from opendbc.car.hyundai.lane_line_time import lane_line_time
 from opendbc.car.hyundai.vehicle_gps import VehicleGPS, register_vehicle_gps
-from opendbc.car.hyundai.values import HyundaiFlags, CAR, DBC, Buttons, CarControllerParams, CAMERA_SCC_CAR, HyundaiExtFlags, \
+from opendbc.car.hyundai.values import has_hda2_cluster, HyundaiFlags, CAR, DBC, Buttons, CarControllerParams, CAMERA_SCC_CAR, HyundaiExtFlags, \
                                        EV_MODE_ACTIVE_VALUES, EV_MODE_STATUS_ADDR, EV_MODE_STATUS_DLC, EV_MODE_STATUS_MSG, \
                                        EV_MODE_STATUS_SIGNAL
 from opendbc.car.interfaces import CarStateBase
@@ -565,6 +566,7 @@ class CarState(CarStateBase):
     right_lamp = cp.vl["CGW1"]["CF_Gway_TurnSigRh"]
     ret.leftBlinker, ret.rightBlinker = self.update_blinker_from_lamp(50, left_lamp, right_lamp)
     ret.turnLampState = ("dark", "left", "right", "both")[bool(left_lamp) + 2 * bool(right_lamp)]
+    ret.turnLampPhaseValid = fresh_lamp_signals(cp, 0x541, 8, "CF_Gway_TurnSigLh", "CF_Gway_TurnSigRh")
     ret.steeringTorque = cp.vl["MDPS12"]["CR_Mdps_StrColTq"]
     ret.steeringTorqueEps = cp.vl["MDPS12"]["CR_Mdps_OutTq"]
     ret.steeringPressed = self.update_steering_pressed(abs(ret.steeringTorque) > self.params.STEER_THRESHOLD, 5)
@@ -612,6 +614,7 @@ class CarState(CarStateBase):
       ret.espActive = cp.vl["TCS11"]["ABS_ACT"] == 1
       ret.accFaulted = cp.vl["TCS13"]["ACCEnable"] != 0  # 0 ACC CONTROL ENABLED, 1-3 ACC CONTROL DISABLED
       ret.brakeLights = bool(cp.vl["TCS13"]["BrakeLight"] or ret.brakePressed)
+    ret.brakeLampState = brake_lamp_state(cp, 0x394, 8, "BrakeLight")
 
     if self.pedal_interceptor_state is not None:
       # ACCEnable describes a nonexistent SCC in this adapter. Brake/hold,
@@ -1402,6 +1405,7 @@ class CarState(CarStateBase):
     ret.standstill = ret.wheelSpeeds.fl <= STANDSTILL_THRESHOLD and ret.wheelSpeeds.rr <= STANDSTILL_THRESHOLD
 
     ret.brakeLights = ret.brakePressed or cp.vl["TCS"]["BrakeLight"] == 1 or ret.aEgo < -0.5
+    ret.brakeLampState = brake_lamp_state(cp, 0x175, 24, "BrakeLight")
 
     ret.steeringRateDeg = cp.vl["STEERING_SENSORS"]["STEERING_RATE"]
 
@@ -1448,6 +1452,8 @@ class CarState(CarStateBase):
       right_blinker_lamp = blinkers_info["RIGHT_LAMP"] or blinkers_info["RIGHT_LAMP_ALT"]
       ret.leftBlinker, ret.rightBlinker = self.update_blinker_from_lamp(50, left_blinker_lamp, right_blinker_lamp)
       ret.turnLampState = ("dark", "left", "right", "both")[bool(left_blinker_lamp) + 2 * bool(right_blinker_lamp)]
+      addr, size = (0x413, 8) if self.blinkers is not None else (0x3E3, 16)
+      ret.turnLampPhaseValid = fresh_lamp_signals(cp, addr, size, "LEFT_LAMP", "LEFT_LAMP_ALT", "RIGHT_LAMP", "RIGHT_LAMP_ALT")
       ret.blinkerLamp = 1 if left_blinker_lamp else 2 if right_blinker_lamp else 0
 
     if self.CP.enableBsm:
@@ -1513,16 +1519,9 @@ class CarState(CarStateBase):
 
     speed_limit_cam = False
     corner = False
-    if self.CP.carFingerprint == CAR.KIA_EV6 and self.CP.flags & HyundaiFlags.CANFD_HDA2:
+    if has_hda2_cluster(self.CP):
       parser = cp_cam if self.CP.flags & HyundaiFlags.CAMERA_SCC else cp
-      for name, address, kinds in (("ADRV_0x1ea", 0x1ea, (1, 2, 3, 4)), ("CCNC_0x162", 0x162, (3, 4, 5, 6))):
-        source = _fresh_cluster_rx(parser, name, address)
-        if source:
-          for side, prefix in (("LR", "displayRearLeft"), ("RR", "displayRearRight")):
-            distance, lateral = source[side + "_DETECT_DISTANCE"], source[side + "_DETECT_LATERAL"]
-            if not getattr(ret, prefix + "Distance") and source[side + "_DETECT"] in kinds and 0 < distance < 25.5 and 0 < lateral <= 12.7:
-              setattr(ret, prefix + "Distance", distance)
-              setattr(ret, prefix + "Lateral", lateral)
+      set_display_rear_slots(ret, _fresh_cluster_rx(parser, "ADRV_0x1ea", 0x1ea), _fresh_cluster_rx(parser, "CCNC_0x162", 0x162))
     corner_infos = [info for info in (self.adrv_0x1ea, self.ccnc_0x162) if info is not None]
     if corner_infos:
       def corner_max(signal):
@@ -1693,13 +1692,13 @@ class CarState(CarStateBase):
 
     CAN = CanBus(CP)
     pt_parser = register_vehicle_gps(CANParser(DBC[CP.carFingerprint][Bus.pt], msgs, CAN.ECAN))
-    if CP.carFingerprint == CAR.KIA_EV6 and CP.flags & HyundaiFlags.CANFD_HDA2 and not CP.flags & HyundaiFlags.CAMERA_SCC:
+    if has_hda2_cluster(CP) and not CP.flags & HyundaiFlags.CAMERA_SCC:
       # Optional display data received on ECAN with the ADAS-module harness.
       # Missing packets or a skipped counter must not invalidate vehicle controls.
       pt_parser._add_message("ADRV_0x161", math.nan, ignore_counter=True)
       pt_parser._add_message("ADRV_0x1ea", math.nan, ignore_counter=True)
       pt_parser._add_message("CCNC_0x162", math.nan, ignore_counter=True)
-      if CP.openpilotLongitudinalControl:
+      if CP.carFingerprint == CAR.KIA_EV6 and CP.openpilotLongitudinalControl:
         pt_parser._add_message("SCC_CONTROL", math.nan)
     if CP.extFlags & HyundaiExtFlags.EV_MODE_STATUS_230:
       # Display-only while the signal is fleet-validated: checksum and freshness

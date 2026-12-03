@@ -259,13 +259,14 @@ def main(demo=False):
   sunny_small, sunny_big = sunny_models.key_for(False, True), sunny_models.key_for(True, True)
   internal_primary = sunny_models.internal_primary(boot=True)
   lat2v_requested = sunny_big == sunny_models.LAT2V and not internal_primary
-  usbgpu_pkl_path = usbgpu_compiled_path()
+  usbgpu_pkl_path = None if lat2v_requested else usbgpu_compiled_path()
   if lat2v_requested:
     from openpilot.selfdrive.alpamayo.install import ready
-    lat2v_qualified = ready()
+    lat2v_installed = ready()
   else:
-    lat2v_qualified = False
-  _compiled = lat2v_qualified if lat2v_requested else bool(sunny_big or usbgpu_pkl_path is not None)
+    lat2v_installed = False
+  lat2v_pending = lat2v_requested and not lat2v_installed and bool(sunny_models.lat2v_request())
+  _compiled = lat2v_installed if lat2v_requested else bool(sunny_big or usbgpu_pkl_path is not None)
   _hardware_seen = params.get_bool("UsbGpuHardwareSeen")
   _present = usbgpu_present()
   if not internal_primary and not lat2v_requested and not _present and _compiled and _hardware_seen:
@@ -280,13 +281,16 @@ def main(demo=False):
   _startup_failed = params.get_bool("UsbGpuStartupFailed")
   lat2v = None
   if lat2v_requested:
-    _startup_failed = not lat2v_qualified
+    _startup_failed = not lat2v_installed and not lat2v_pending
     params.put_bool("UsbGpuStartupFailed", _startup_failed)
-    if not _startup_failed:
+    if lat2v_installed:
       from openpilot.selfdrive.alpamayo.carrot import CarrotPlan
       lat2v = CarrotPlan(messaging, params)
-    else:
+    elif _startup_failed:
       sunny_models.mark_load(True, sunny_models.LAT2V)
+    else:
+      sunny_models.mark_load(True, None)
+      cloudlog.warning("lat2v package preparation pending; starting the internal model")
   USBGPU = _present and _compiled and not _startup_failed and not internal_primary and not lat2v_requested
   cloudlog.warning(f"usbgpu present: {_present}, compiled: {_compiled}, startup_failed: {_startup_failed}, requested: {USBGPU}")
   params.put_bool("UsbGpuPresent", _present)
@@ -297,7 +301,7 @@ def main(demo=False):
   params.put_bool("UsbGpuActive", False)
   if lat2v is not None:
     lat2v.set_connected(_present)
-  if _present and (not _compiled or _startup_failed):
+  if _present and not lat2v_pending and (not _compiled or _startup_failed):
     queue_usbgpu_error_tmux(params, "USB present but eGPU model unavailable at startup")
   use_wide_camera = bool(params.get("UseWideCamera", return_default=True))
 
@@ -505,6 +509,9 @@ def main(demo=False):
   # The camera-only profile leaves lane changes to the driver. A neutral
   # desire prevents radar-assisted maneuvers from feeding the next model frame.
   vision_only = camera_only(active_planner_mode(CP, params))
+  from openpilot.selfdrive.controls.lib.desire_lib.corner_traffic import CornerTraffic, supported as corner_traffic_supported
+  corner_traffic = CornerTraffic() if not vision_only and corner_traffic_supported(CP, params.get_int('EnableCornerRadar')) else None
+  corner_sm = SubMaster(['liveTracks']) if corner_traffic is not None else None
   DH = DesireHelper(fingerprint=CP.carFingerprint, native_voice_signal=native_indicator(CP) is not None,
                     tesla_auto_signals=CP.brand == "tesla" and bool(CP.flags & TeslaFlags.AUTO_TURN_SIGNALS),
                     boundary_indicator_supported=CP.carFingerprint == 'HYUNDAI_IONIQ_5_PE')
@@ -536,7 +543,7 @@ def main(demo=False):
       params.put_bool_nonblocking("UsbGpuPresent", usbgpu_present_now)
       if usbgpu_present_now:
         params.put_bool_nonblocking("UsbGpuHardwareSeen", True)
-      params.put_bool_nonblocking("UsbGpuCompiled", lat2v_qualified if lat2v_requested else bool(sunny_big or usbgpu_compiled_path() is not None))
+      params.put_bool_nonblocking("UsbGpuCompiled", lat2v_installed if lat2v_requested else bool(sunny_big or usbgpu_compiled_path() is not None))
 
     frames = camera_gap.receive(vipc_client_main, vipc_client_extra if use_extra_client else None)
     if frames is None:
@@ -712,6 +719,13 @@ def main(demo=False):
         radar_now = boot_time_ns()
         radar_turn_sides = {s: occupied_side(sm, s, radar_now) for s in ('left', 'right')}
       if not vision_only:
+        if corner_sm is not None:
+          corner_sm.update(0)
+          now_ns = time.clock_gettime_ns(getattr(time, 'CLOCK_BOOTTIME', time.CLOCK_MONOTONIC))
+          DH.left.corner_clear, DH.right.corner_clear = corner_traffic.update(
+            corner_sm['liveTracks'], corner_sm.logMonoTime['liveTracks'], now_ns,
+            indicator_valid and sm['carState'].canValid and not sm['carState'].canTimeout and
+            corner_sm.valid['liveTracks'] and corner_sm.alive['liveTracks'])
         DH.update(sm['carState'], modelv2_send.modelV2, sm['carControl'].latActive, lane_change_prob, sm['carrotMan'], sm['radarState'],
                   indicator_valid=indicator_valid, indicator_curvature=sm['carControl'].actuators.curvature,
                   indicator_yaw_rate=indicator_yaw_rate,

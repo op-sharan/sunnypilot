@@ -9,6 +9,24 @@ let lastStatus = null;
 let restartPending = false;
 
 const FALLBACK_STRINGS = {
+  lat2v_device_verified: "The latest attempt identified the AMD GPU and its VRAM.",
+  lat2v_weights_verified: "The latest attempt loaded the model and verified its weights on the AMD GPU.",
+  lat2v_health_stop: "A device or input health check stopped the previous attempt.",
+  lat2v_system_ram: "The previous attempt had too little available system RAM.",
+  lat2v_recording_disk: "The previous attempt had too little free space on the recording disk.",
+  lat2v_ram_or_disk: "The previous attempt ran low on system RAM or recording disk space. This version did not record which.",
+  lat2v_retrying: "Retrying lat2v after an error",
+  lat2v_retrying_detail: "The previous attempt stopped. The internal model continues driving while lat2v restarts. Diagnostics include the last recorded error.",
+  lat2v_waiting_plan: "lat2v warmup complete · waiting for plans",
+  lat2v_waiting_plan_detail: "The eGPU completed warmup. The internal model continues driving until lat2v supplies stable, valid plans and both controls are disengaged.",
+  lat2v_warming: "Warming up lat2v",
+  lat2v_warming_detail: "The internal model provides driving actions while lat2v prepares its first usable plans.",
+  waiting_disengaged: "lat2v ready · waiting to switch",
+  waiting_disengaged_detail: "The internal model is in use. Once steering and cruise assistance are both off, lat2v can take over if plans remain valid.",
+  lat2v_prepare: "lat2v preparation required",
+  lat2v_prepare_detail: "Park and open the model selector to check package preparation.",
+  lat2v_unavailable: "No usable lat2v plan",
+  lat2v_unavailable_detail: "The internal model provides driving actions. Download diagnostics to see worker and process status.",
   recovering: "eGPU reconnecting",
   recovering_detail: "The internal model remains in use while eGPU recovery is attempted, up to three times.",
   recovery_ready: "eGPU READY",
@@ -23,6 +41,8 @@ const FALLBACK_STRINGS = {
   waiting_for_ignition: "Waiting for ignition",
   compiling: "Compiling eGPU model",
   compiled: "Ready to use",
+  gpu_warming: "eGPU connected · model loading",
+  gpu_warming_detail: "Waiting for the driving model to publish its first output.",
   error: "eGPU setup failed",
   runtime_error: "eGPU unavailable",
   recovery_restart: "Once parked, open User / System below and press Reboot once. If this happens again, send a screenshot of this card for support.",
@@ -32,8 +52,12 @@ const FALLBACK_STRINGS = {
   active: "eGPU running",
   waiting_for_network_detail: "Keep an internet connection available. Installation retries automatically every 30 seconds.",
   installing_detail: "Preparing the verified model and runtime. The current driving model continues running.",
-  installed_detail: "This package is available on the device. The selector shows which model is producing predictions.",
+  installed_detail: "This package is available on the device.",
   active_detail: "The eGPU is currently running the driving model.",
+  alternate_internal: "The built-in GPU is providing predictions.",
+  alternate_jetlink: "The Jetlink host is providing predictions.",
+  alternate_usbGpu: "Another USB eGPU model is providing predictions.",
+  failure_model_missing: "The selected weights are missing. While parked and offroad, reselect the model to download and verify its files.",
   failure_dns: "Cannot resolve the download server address. Check the internet connection; retry is automatic.",
   failure_clock: "Certificate not yet valid. Waiting for the device clock/network to recover; retry is automatic.",
   failure_network: "Download connection interrupted. Retrying automatically.",
@@ -187,7 +211,11 @@ function render(status = lastStatus) {
   retryButton.textContent = t("retry_verification");
   retryButton.disabled = !status.rejection?.can_request || !!status.rejection?.retry_pending;
   if (diagnostics) {
-    diagnostics.hidden = !status.available || state !== "error" || !!status.active;
+    const lat2v = status.model_id === "lat2v";
+    const sha = status.sha256 || "";
+    diagnostics.href = lat2v ? "./api/egpu/model/lat2v/diagnostics" : `./api/egpu/model/diagnostics?sha256=${encodeURIComponent(sha)}`;
+    diagnostics.download = lat2v ? "lat2v-diagnostics.json" : "egpu-diagnostics.json";
+    diagnostics.hidden = !status.available || (!lat2v && (status.active || !["error", "recovery_stopped"].includes(state) || !/^[0-9a-f]{64}$/.test(sha)));
     diagnostics.textContent = t("diagnostics");
   }
 
@@ -212,7 +240,7 @@ function render(status = lastStatus) {
     card.hidden = false;
     card.dataset.state = host.severity === "error" ? "error" : "compiled";
     card.classList.remove("is-running");
-    document.getElementById("egpuModelTitle").textContent = `${host.label} · ${status.library?.models?.find(m => m.id === status.library.effective)?.name || "Jetson"}`;
+    document.getElementById("egpuModelTitle").textContent = host.label;
     stateEl.textContent = usbBlocked ? t("host_usb_error") : t(`host_${host.severity || "unknown"}`);
     detailEl.textContent = "";
     progressEl.hidden = true;
@@ -234,8 +262,22 @@ function render(status = lastStatus) {
   detailEl.textContent = status.error_code
     ? t(Object.hasOwn(FALLBACK_STRINGS, failureKey) ? failureKey : "error_detail")
     : t(active ? "active_detail" : `${state}_detail`);
+  if (status.alternate_source) detailEl.textContent += " " + t("alternate_" + status.alternate_source);
+  if (status.model_id === "lat2v" && ["lat2v_unavailable", "lat2v_retrying"].includes(state) && status.last_health_stop) {
+    const source = status.last_health_stop;
+    const detail = ["system_ram", "recording_disk", "ram_or_disk"].includes(source)
+      ? t(`lat2v_${source}`) : t("lat2v_health_stop") + (source === "unspecified" ? "" : ` (${source})`);
+    detailEl.textContent += " " + detail;
+  }
+  if (status.model_id === "lat2v" && !active && ["device_verified", "weights_verified"].includes(status.gpu_stage)) {
+    detailEl.textContent += " " + t("lat2v_" + status.gpu_stage);
+  }
   recoveryEl.hidden = !runtimeFailure;
   recoveryEl.textContent = runtimeFailure ? t("recovery_restart") : "";
+  if (["recovering", "recovery_stopped"].includes(state) && ["usb", "pcie", "timeout"].includes(status.recovery?.failure_code)) {
+    recoveryEl.hidden = false;
+    recoveryEl.textContent = t(`failure_${status.recovery.failure_code}`);
+  }
   if (blocked) {
     const rejection = status.rejection;
     detailEl.textContent = t(rejection.reason === "device_restart_required" ? "blocked_device"
@@ -271,7 +313,7 @@ async function refresh() {
     if (!lastStatus && root) renderModelConnectionError(root);
     if (lastStatus) {
       const {library, jetlink} = lastStatus;
-      render({...lastStatus, active: false,
+      render({...lastStatus, active: false, alternate_source: null,
         library: library?.selector ? {...library, selector: {...library.selector, offroad: false, runtime: null, connection_lost: true}} : library,
         jetlink: jetlink && {...jetlink, severity: "unknown", addresses: [], temp_c: null, reason: "", fresh: false}});
     }

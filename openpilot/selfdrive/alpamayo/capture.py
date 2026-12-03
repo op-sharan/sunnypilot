@@ -11,6 +11,8 @@ CP_FIELDS = ('mass', 'rotationalInertia', 'wheelbase', 'centerToFront', 'steerRa
 
 # Names inside the worker describe its inputs; wire names are owned by Carrot.
 SERVICES = {'vehicleParameters': 'liveParameters', 'extrinsicsCalibration': 'liveCalibration', 'deviceMotion': 'livePose'}
+CAMERA_STATES = ('roadCameraState', 'wideRoadCameraState')
+DEVICE_SERVICES = ('deviceState', *CAMERA_STATES)
 
 
 def copy_vision_buffer(camera, client, buf, clock=time.monotonic_ns):
@@ -46,6 +48,7 @@ def state_value(kind, msg):
                 carrotSourceMonoTime=int(msg.carrotSourceMonoTime)), True
   if kind == 'modelV2':
     value = msg.to_dict()
+    value.pop('rawPredictions', None)  # Optional binary debug output is not part of the comparison.
     if value.get('alpamayoQueryMonoTime'):
       value['action'] = value['localAction']  # Preserve the independent small-model comparison.
     return value, True
@@ -66,13 +69,18 @@ class SmallModelOutput:
   def decode(self):
     """The recorded dict, or None when it is not finite JSON (the row is then invalid)."""
     from openpilot.cereal import messaging
-    return finite_state(state_value('modelV2', messaging.log_from_bytes(self.raw).modelV2)[0])
+    value, _ = state_value('modelV2', messaging.log_from_bytes(self.raw).modelV2)
+    try:
+      return finite_state(value)
+    except (ValueError, TypeError):
+      return None  # An oversized or non-JSON audit row must not terminate the camera supervisor.
 
 
 class NativeProducer:
   def __init__(self, store):
     self.store = store
     self.stop = threading.Event()
+    self.live_inputs = threading.Event()
     self.threads = []
     self.error = self.health = None
 
@@ -99,13 +107,12 @@ class NativeProducer:
 
   def states(self):
     from openpilot.cereal import messaging
-    kinds = (*STATE_LIMITS, 'modelV2')
-    # Every queued message, not only the latest: a delayed loop must not leave gaps in the measured motion history.
-    socks = {kind: messaging.sub_sock(SERVICES.get(kind, kind)) for kind in kinds}
-    sm = messaging.SubMaster(['modelV2', 'deviceState', 'roadCameraState', 'wideRoadCameraState'])
+    # carParams is infrequent. Retain it through warmup without buffering live model and motion history.
+    socks = {'carParams': messaging.sub_sock('carParams')}
     while not self.stop.is_set():
-      sm.update(0)
-      received = time.monotonic_ns()
+      if self.live_inputs.is_set() and 'modelV2' not in socks:
+        # Drain every queued message once live: motion history needs consecutive samples.
+        socks.update({kind: messaging.sub_sock(SERVICES.get(kind, kind)) for kind in (*STATE_LIMITS, 'modelV2') if kind != 'carParams'})
       for kind, sock in socks.items():
         raws = messaging.drain_sock_raw(sock)
         received = time.monotonic_ns()  # after the drain: no message is stamped later than its receipt
@@ -116,22 +123,29 @@ class NativeProducer:
           stamp = int(msg.timestamp) if kind == 'deviceMotion' and msg.timestamp > 0 else int(event.logMonoTime)
           # state_value constructs detached Python values. The store can keep them without copying the full modelV2 again.
           self.store.add_state(kind, stamp, received, value, bool(event.valid and valid), owned=True)
-      self.health = {'time_ns': received, 'model_alive': bool(sm.alive['modelV2'] and sm.valid['modelV2']),
-                     'model_age_ns': received-int(sm.logMonoTime['modelV2']),
-                     'device_valid': bool(sm.all_checks(['deviceState', 'roadCameraState', 'wideRoadCameraState']) and
-                                          str(sm['deviceState'].deviceType) == 'mici' and
-                                          all(str(sm[k].sensor) == 'os04c10' for k in ('roadCameraState', 'wideRoadCameraState'))),
-                     'thermal_status': str(sm['deviceState'].thermalStatus)}
-      self.stop.wait(.005)
+      self.stop.wait(.005 if self.live_inputs.is_set() else .05)
 
-  def start(self):
+  def monitor_health(self):
+    from openpilot.cereal import messaging
+    sm = messaging.SubMaster(['modelV2', *DEVICE_SERVICES])
+    while not self.stop.is_set():
+      sm.update(100)
+      self.health = health_snapshot(sm, time.monotonic_ns())
+
+  def _start_thread(self, work, *args):
+    thread = threading.Thread(target=self.guarded, args=(work, *args), daemon=True)
+    self.threads.append(thread)
+    thread.start()
+
+  def start_states(self):
+    self._start_thread(self.monitor_health)
+    self._start_thread(self.states)
+
+  def start_cameras(self):
     from msgq.visionipc import VisionStreamType
-    jobs = [(self.camera, (1, VisionStreamType.VISION_STREAM_WIDE_ROAD)),
-            (self.camera, (6, VisionStreamType.VISION_STREAM_ROAD)), (self.states, ())]
-    for work, args in jobs:
-      thread = threading.Thread(target=self.guarded, args=(work, *args), daemon=True)
-      self.threads.append(thread)
-      thread.start()
+    self.live_inputs.set()
+    self._start_thread(self.camera, 1, VisionStreamType.VISION_STREAM_WIDE_ROAD)
+    self._start_thread(self.camera, 6, VisionStreamType.VISION_STREAM_ROAD)
 
   def close(self):
     self.stop.set()
@@ -139,10 +153,29 @@ class NativeProducer:
       thread.join(timeout=.5)
 
 
-def device_healthy(health, now):
-  return (health is not None and health['device_valid'] and 0 <= now-health['time_ns'] < 500_000_000 and
-          health['thermal_status'] not in ('red', 'danger'))
+def health_snapshot(sm, now):
+  issue = None
+  for service in DEVICE_SERVICES:
+    if not sm.alive[service] or not sm.valid[service]:
+      issue = service + (' missing or stale' if not sm.alive[service] else ' invalid')
+      break
+  if issue is None:
+    device = sm['deviceState']
+    if str(device.thermalStatus) not in ('green', 'yellow'):
+      issue = f'deviceState thermalStatus={device.thermalStatus}'
+    elif str(device.deviceType) != 'mici':
+      issue = f'deviceState deviceType={device.deviceType}'
+    else:
+      for service in CAMERA_STATES:
+        if str(sm[service].sensor) != 'os04c10':
+          issue = f'{service} sensor={sm[service].sensor}'
+          break
+  return {'time_ns': now, 'device_issue': issue, 'cadence_issue': next(
+            (s + ' frequency out of range' for s in DEVICE_SERVICES if not sm.freq_ok[s]), None),
+          'model_alive': sm.alive['modelV2'] and sm.valid['modelV2'], 'model_ns': sm.logMonoTime['modelV2']}
 
 
-def healthy(health, now):
-  return device_healthy(health, now) and health['model_alive'] and 0 <= health['model_age_ns'] < 250_000_000
+def device_issue(health, now):
+  if health is None or not 0 <= now - health['time_ns'] < 500_000_000:
+    return 'health monitor missing or stale'
+  return health['device_issue']

@@ -1,11 +1,12 @@
+import { appendDownloads } from "./model_downloads.js";
+
 const EN = {
   title: "sunnypilot driving model selector", small: "Small model · built-in GPU", large: "Large model · eGPU",
   primary: "Primary model after reboot", auto: "Prefer external large model", internal: "Internal small model",
   scene: "C3X / C4 device display", legacy: "Use device layout", dynamic: "Dynamic 3D", camera: "Camera", perception: "Model perception 3D",
   help: "Both model choices are saved separately. First use downloads and verifies the model. Restart the parked device to apply.",
   parked: "Turn the ignition off to change these settings.", boot: "Boot configuration", loading: "Loading models…",
-  runtime: "Model producing driving predictions", standby: "Offroad · model on standby", awaiting: "Waiting for a current model output",
-  unknown_model: "Model name unavailable", internal_chip: "Built-in GPU", last_step: "Last step",
+  last_step: "Last step",
   unavailable: "Cannot load the model list. Checking the connection…", preparing: "Preparing model…",
   connecting: "Connecting", downloading: "Downloading", verifying: "Verifying file", installing: "Installing",
   receiving: "received",
@@ -16,6 +17,7 @@ const EN = {
   lat2v_offroad: "Turn the ignition off or enable forced offroad in Park.",
   lat2v_unsaved: "Preparation stopped before the choice was saved.",
   lat2v_retry: "Prepare lat2v again",
+  restore_large: "Download and verify selected model",
   lat2v_diagnostics: "Export lat2v diagnostics",
   lat2v_unsupported: "Requires a comma four",
   lat2v_queued: "Queued for download",
@@ -25,6 +27,8 @@ const EN = {
   lat2v_waiting_egpu: "Downloaded · waiting for powered 5 Gbps Chestnut",
   lat2v_waiting_recordings: "Waiting for synchronized road and wide-camera recordings",
   lat2v_verifying_gpu: "Verifying on eGPU",
+  lat2v_scan: "Checking paired recordings", lat2v_load: "Loading model on eGPU", lat2v_warmup: "Warming up GPU inference",
+  lat2v_predict: "Checking recorded trajectories", lat2v_finish: "Finishing GPU replay",
   lat2v_failed: "Verification failed",
 };
 const t = key => typeof getUIText === "function" ? getUIText("driving_models_" + key, EN[key]) : EN[key];
@@ -113,10 +117,17 @@ export async function renderDrivingLibrary(root, library) {
   const install = state.lat2v_install || {};
   const transfer = job?.state === "preparing" ? job :
     install.state === "preparing" ? {model: "lat2v", progress: install.progress} : null;
-  const name = id => models.find(model => model.id === id)?.name || id;
+  const name = id => {
+    const model = models.find(model => model.id === id);
+    const source = model?.source_model && models.find(item => item.id === model.source_model);
+    return source ? model.name + " · " + source.name : model?.name || id;
+  };
   const paused = install.state === "waiting_offroad" && install.previous_state;
-  const signature = JSON.stringify([{...state, lat2v_install: [install.state, install.detail, paused, paused && install.progress],
-    job: [job?.state, job?.model, job?.park_block, job?.detail]}, library.selected, t("title")]);
+  const verify = install.state === "verifying_gpu" || paused === "verifying_gpu";
+  const replay = verify && install.progress?.stage ? t("lat2v_" + install.progress.stage) || install.progress.file : "";
+  const item = replay && install.progress.count ? ` ${install.progress.completed}/${install.progress.count}` : "";
+  const signature = JSON.stringify([{...state, runtime: undefined, lat2v_install: [install.state, install.detail, paused, paused && install.progress, replay, item],
+    job: [job?.state, job?.model, job?.park_block, job?.detail]}, library.selected, library.jetson_inventory_fresh, t("title")]);
   if (root.dataset.signature === signature) {
     updateTransfer(root, transfer, name(transfer?.model), state.connection_lost);
     return;
@@ -124,16 +135,6 @@ export async function renderDrivingLibrary(root, library) {
   transferViews.delete(root);
   root.dataset.signature = signature;
   root.replaceChildren(element("h3", t("title")), element("p", t("help")));
-  const live = state.runtime;
-  const liveName = live?.name || models.find(m => m.id === live?.id)?.name ||
-    (live?.source === "jetlink" && library.models.find(m => m.jetson_sha256 === live.id)?.name) || t("unknown_model");
-  const source = {internal: t("internal_chip"), usbGpu: "USB eGPU", jetlink: "Jetson"};
-  const reading = live && source[live.source] && !state.offroad && !state.connection_lost
-    ? liveName + " · " + source[live.source] : t(state.offroad && !state.connection_lost ? "standby" : "awaiting");
-  const runtime = element("p", t("runtime") + " · " + reading);
-  runtime.className = "model-boot";
-  runtime.setAttribute("role", "status");
-  root.append(runtime);
   if (transfer) {
     transferView(root, name(transfer.model));
     updateTransfer(root, transfer, name(transfer.model), state.connection_lost);
@@ -149,10 +150,10 @@ export async function renderDrivingLibrary(root, library) {
   if (install.state) {
     const progress = install.progress;
     const received = paused && progress?.received > 0 ? formatMiB(progress.received) : "";
-    const last = paused ? [t("last_step"), t("lat2v_" + paused), progress?.file, received].filter(Boolean).join(" · ") : "";
+    const last = paused ? [t("last_step"), t("lat2v_" + paused), replay ? replay + item : progress?.file, received].filter(Boolean).join(" · ") : "";
     const block = !state.connection_lost && lat2vBlock && (install.state === "waiting_egpu" ||
       (install.state === "waiting_offroad" && lat2vBlock !== "offroad")) ? t("lat2v_" + lat2vBlock) : "";
-    const note = element("p", [name("lat2v"), t("lat2v_" + install.state), block, last, install.detail].filter(Boolean).join(" · "));
+    const note = element("p", [name("lat2v"), t("lat2v_" + install.state), !paused && replay && replay + item, block, last, install.detail].filter(Boolean).join(" · "));
     note.setAttribute("role", "status");
     root.append(note);
   } else if (state.next.large === "lat2v" && state.boot.large !== "lat2v" && job?.model !== "lat2v") {
@@ -208,12 +209,20 @@ export async function renderDrivingLibrary(root, library) {
     const groups = ["carrot-wip", "sunnypilot"].map(source => [source, models.filter(m => m.source === source && m.size === size)
       .map(m => {
         const original = library.models.find(item => item.id === m.id);
-        return [m.id, original?.noo ? m.name + " · NOO" : m.name];
+        return [m.id, original?.noo ? name(m.id) + " · NOO" : name(m.id)];
       })]);
     addSelect(size, size === "large" && install.state ? "lat2v" : state.next[size], groups);
   }
   addSelect("primary", state.next.primary, [["", [["internal", t("internal")], ["auto", t("auto")]]]]);
   addSelect("scene", state.scene, [["", ["legacy", "dynamic", "camera", "perception"].map((label, i) => [i - 1, t(label)])]]);
+  if (state.missing_large_model && state.missing_large_model === state.next.large) {
+    const restore = element("button", t("restore_large"));
+    restore.type = "button";
+    restore.className = "btn btn-secondary";
+    restore.disabled = !state.offroad || state.connection_lost || job?.state === "preparing";
+    restore.addEventListener("click", () => !restore.disabled && submit("large", state.missing_large_model));
+    root.append(restore);
+  }
   if (job?.state === "failed" || (job?.state === "saved" && [state.next.small, state.next.large].includes(job.model))) {
     const detail = job.park_block ? t("lat2v_unsaved") : job.detail || t(job.state);
     const note = element("p", name(job.model) + " · " + detail);
@@ -231,11 +240,13 @@ export async function renderDrivingLibrary(root, library) {
   }
   for (const key of state.failed || []) root.append(element("p", t("load_failed") + " · " + name(key)));
   if (state.internal_build_failed) root.append(element("p", t("load_failed") + " · " + t("small")));
-  if (library.selected && library.selected !== state.next.large) root.append(element("p", t("jetson") + " · " + name(library.selected)));
+  if (!state.connection_lost && library.jetson_inventory_fresh && library.selected && library.selected !== state.next.large)
+    root.append(element("p", t("jetson") + " · " + name(library.selected)));
   if (install.state || state.next.large === "lat2v" || state.boot.large === "lat2v") {
     const link = element("a", t("lat2v_diagnostics"));
     link.href = "./api/egpu/model/lat2v/diagnostics";
     link.download = "lat2v-diagnostics.json";
     root.append(link);
   }
+  appendDownloads(root, Boolean(state.offroad && !state.connection_lost && job?.state !== "preparing"));
 }

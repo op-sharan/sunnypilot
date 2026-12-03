@@ -1,5 +1,6 @@
 """Supervise the isolated GPU worker and forward plans only in planner mode."""
 import json
+from contextlib import suppress
 import os
 from pathlib import Path
 import signal
@@ -17,16 +18,29 @@ ANCHOR_WAIT_NS = 200_000_000  # Allows two-camera priming in this slot after a s
 START_LATENESS_NS = 200_000_000  # the worker predicts a slot only if it picks it up within this time of its opening
 RING_LATENESS_NS = 80_000_000  # the same with 100 ms slots, where a later slot opens soon after
 RING_STARVATION_NS = 400_000_000  # with 100 ms slots, a slot after this long without a prediction uses START_LATENESS_NS
+WARMUP_CADENCE_GRACE_NS = 1_500_000_000  # Three nominal deviceState samples. No live inputs or outputs during this wait.
 
 def planner_mode():
   """Alpamayo takes the place of the big driving model: installed, not turned off, and not in record-only mode."""
-  from openpilot.selfdrive.alpamayo.install import ready
+  from openpilot.selfdrive.alpamayo.install import complete
   from openpilot.common import sunny_models
-  return sunny_models.key_for(True, True) == sunny_models.LAT2V and not sunny_models.internal_primary(True) and ready()
+  return sunny_models.key_for(True, True) == sunny_models.LAT2V and not sunny_models.internal_primary(True) and complete()
 
 
 class WorkerStopped(RuntimeError):
   """A fresh worker can recover without restarting modeld or interrupting the local model."""
+
+
+def record_failure(root, stage, error):
+  # The worker has separate stderr. Preserve the cause without copying camera inputs or predictions.
+  from openpilot.selfdrive.alpamayo.inference import ResourceShortage
+  cause = error.__cause__ or error
+  with suppress(OSError):
+    path = root / (stage + '-error.json')
+    temporary = path.with_suffix('.tmp')
+    facts = cause.snapshot if isinstance(cause, ResourceShortage) else {}
+    temporary.write_text(json.dumps(dict(type=type(cause).__name__, detail=str(cause)[:512], time_ns=time.monotonic_ns(), **facts)))
+    temporary.replace(path)
 
 
 def worker_cpu_ticks(pid):
@@ -99,7 +113,7 @@ def main():
   if not planner_mode():
     return
   os.sched_setaffinity(0, {0, 1, 2, 3, 6})  # Frame copies stay off the worker's cores 5 and 7.
-  from openpilot.selfdrive.alpamayo.runtime import private_output, ram_handoff, storage_ok
+  from openpilot.selfdrive.alpamayo.runtime import INPUT_LIMIT, ResourceShortage, private_output, ram_handoff, resource_shortage
   from openpilot.selfdrive.alpamayo.install import config_path as installed_config
   config_path = installed_config().resolve()
   config = json.loads(config_path.read_text())
@@ -109,8 +123,8 @@ def main():
   if not python.is_file() or python == Path(sys.executable):
     raise ValueError('Configure a separate, pinned Alpamayo Python environment')
   output = Path(config['output'])
-  if not output.is_absolute() or not output.is_dir() or not storage_ok(output, 128*1024**2):
-    raise ValueError('Configure an existing output directory with recording disk reserve')
+  if not output.is_absolute() or not output.is_dir():
+    raise ValueError('Configure an absolute existing output directory')
   output = private_output(output)
   if (limit := config.get('output_limit_gb')) is not None:
     prune_output(output, float(limit)*1024**3)
@@ -120,26 +134,43 @@ def main():
     raise KeyboardInterrupt
   signal.signal(signal.SIGTERM, stop)
   boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
-  for attempt in range(3):
+  failures, resource_delay = 0, 15
+  while True:
     root = output/f'{boot}-{time.monotonic_ns()}'
     root.mkdir()
     try:
+      if shortage := resource_shortage(root, INPUT_LIMIT):
+        raise shortage
       with ram_handoff() as handoff:
         supervise(config, config_path, python, root, Path(handoff), cache, boot)
       return
+    except ResourceShortage as exc:
+      record_failure(root, 'supervisor', exc)
     except WorkerStopped as exc:
+      record_failure(root, 'supervisor', exc)
       (root/'worker-exit.txt').write_text(str(exc)+'\n')
-      if attempt == 2:
+      failures += 1
+      if failures == 3:
         raise
-      time.sleep(2**attempt)
+      time.sleep(2**(failures-1))
+      continue
+    except Exception as exc:
+      record_failure(root, 'supervisor', exc)
+      raise
+    # Release the stopped worker and capture buffers before waiting. A full disk
+    # or sustained RAM pressure must not relaunch the GPU or create session files in a loop.
+    time.sleep(resource_delay)
+    resource_delay = min(120, resource_delay*2)
+    while resource_shortage(root, INPUT_LIMIT) is not None:
+      time.sleep(5)
 
 
 def supervise(config, config_path, python, root, handoff, cache, boot):
-  from openpilot.selfdrive.alpamayo.capture import NativeProducer, device_healthy, healthy
+  from openpilot.selfdrive.alpamayo.capture import NativeProducer, device_issue
   from openpilot.selfdrive.alpamayo.frontend import AwaitingFrame, Store, Unavailable
   from openpilot.selfdrive.alpamayo.planner import FREE_WINDOW, deliverable
   from openpilot.selfdrive.alpamayo.frontend import CAMERAS, Selection, anchor_window, slot_exposures
-  from openpilot.selfdrive.alpamayo.runtime import FixedSlots, memory_ok, save_selection, storage_ok
+  from openpilot.selfdrive.alpamayo.runtime import FixedSlots, resource_shortage, save_selection
   free = config.get('period_ms', 500) == 0
   slots = FixedSlots(500 if free else config.get('period_ms', 500))
   rolling = not free and slots.period_ms in (100, 250, 500)
@@ -162,44 +193,44 @@ def supervise(config, config_path, python, root, handoff, cache, boot):
         else:
           msg = messaging.new_message('alpamayoPlan', valid=False)
       pm.send('alpamayoPlan', msg)
-  store = Store()
+  store = Store(rolling_period_ns=slots.period_ns if rolling else None)
   producer = NativeProducer(store)
+  cameras_started = False
   child = None
   worker_start = working_since = None
   next_check, last_ticks = 0., None
   admission = None
   backlog = []  # Superseded slots that still owe their camera pair to the worker's history ring.
   served_plan = False
-  model_seen = False
+  cadence_lost_ns = None
   last_query, last_current = 0, {}
   last_priors, early_slot, last_slot_start = {}, None, None
   predicted, flips, flips_until = {}, {}, 0  # Early predictions and recent +-1 frame flips of the selected priors.
   try:
-    producer.start()
+    producer.start_states()
     with (root/'worker.log').open('xb') as log:
       while True:
         health = producer.health
         now = time.monotonic_ns()
         if producer.error is not None:
           raise RuntimeError('Shadow input capture failed') from producer.error
-        if not device_healthy(health, now):
+        issue = device_issue(health, now)
+        if issue is not None:
           if child is not None:
-            raise WorkerStopped('Device health stopped inference')
+            raise WorkerStopped(f'Device health stopped inference: {issue}')
           producer.stop.wait(.05)
           continue
-        model_healthy = healthy(health, now)
-        if model_seen and not model_healthy:
-          raise WorkerStopped('Small-model health stopped inference')
-        if not model_healthy:
-          admission = None  # Offroad or small model restarting: keep the warm worker, admit nothing.
-          backlog.clear()
-        model_seen |= model_healthy
-        if not memory_ok() or not storage_ok(root, 128*1024**2):
-          raise RuntimeError('Shadow resource reserve reached')
+        if not health['model_alive'] or not 0 <= now - health['model_ns'] < 250_000_000:
+          if child is not None:
+            raise WorkerStopped('Small-model health stopped inference: modelV2 invalid or stale')
+          producer.stop.wait(.05)
+          continue
+        if shortage := resource_shortage(root):
+          raise shortage
         if child is None:
           # Without keep-warm, power Chestnut up only after the small model runs: Karel dropped USB when the
           # warmup overlapped the onroad camera and Adreno load. With keep-warm the worker loads offroad.
-          if not model_healthy:
+          if health['cadence_issue']:
             producer.stop.wait(.05)
             continue
           child = subprocess.Popen([str(python), '-m', 'openpilot.selfdrive.alpamayo.shadowd', str(config_path), str(root), str(handoff)],
@@ -211,10 +242,19 @@ def supervise(config, config_path, python, root, handoff, cache, boot):
         # Weights (~70 s) plus the graph warmup run before ready. A cold compiler cache takes considerably longer.
         if not ready and time.monotonic()-worker_start > 1500:
           raise WorkerStopped('Inference initialization timed out')
-        # No slot or plan can be admitted until the small model is healthy.
-        if not model_healthy:
+        if health['cadence_issue']:
+          # Receipt-rate jitter can be transient under startup load. Only a warming worker can wait.
+          if cadence_lost_ns is None:
+            cadence_lost_ns = now
+          if cameras_started or now - cadence_lost_ns >= WARMUP_CADENCE_GRACE_NS:
+            raise WorkerStopped(f"Device health stopped inference: {health['cadence_issue']}")
           producer.stop.wait(.05)
           continue
+        cadence_lost_ns = None
+        if ready and not cameras_started:
+          # Warmup uses the model's own inputs. Fill the two camera histories only once live slots can use them.
+          producer.start_cameras()
+          cameras_started = True
         if (handoff/'working.bin').exists() or (handoff/'pending.bin').exists():
           elapsed = time.monotonic()
           if working_since is None:
@@ -318,7 +358,7 @@ def supervise(config, config_path, python, root, handoff, cache, boot):
         now = time.monotonic_ns()
         # The worker projects early pairs on a separate thread and encodes them between predictions, so a busy worker
         # still receives them: at 4 Hz the GPU is never idle before an opening.
-        if (ready and model_healthy and len(last_priors) == len(CAMERAS) and upcoming is not None and last_slot_start is not None and
+        if (ready and len(last_priors) == len(CAMERAS) and upcoming is not None and last_slot_start is not None and
             early_slot != upcoming and upcoming-EARLY_LEAD_NS <= now < upcoming-EARLY_CUTOFF_NS and not (handoff/'early.bin').exists()):
           # At 20 FPS the next slot's -0.1 s exposures are normally period/50 ms frames after this slot's. The slot still selects
           # its frames with the normal rules; a matching early encoding only turns into cache hits.
@@ -357,15 +397,19 @@ def supervise(config, config_path, python, root, handoff, cache, boot):
 
 if __name__ == '__main__':
   if len(sys.argv) == 4:
-    if not planner_mode():
-      raise RuntimeError('lat2v is not the qualified boot selection')
     # msgq publishers wake readers with SIGUSR2 by thread ID and keep the IDs of readers that exited. After the kernel
     # reuses such an ID for a thread of this worker, which does not use msgq, the default action killed the worker
     # mid-drive (exit -12, Karel 2026-11-22). Ignore it; compiler child processes inherit the setting.
     signal.signal(signal.SIGUSR2, signal.SIG_IGN)
     # runtime.worker moves per-slot threads to cores 5 and 7 once the onroad policy brings them online.
-    os.sched_setaffinity(0, set(range(6)))
-    from openpilot.selfdrive.alpamayo.runtime import worker
-    worker(json.loads(Path(sys.argv[1]).read_text()), sys.argv[2], sys.argv[3])
+    try:
+      if not planner_mode():
+        raise RuntimeError('lat2v is not the installed boot selection')
+      os.sched_setaffinity(0, set(range(6)))
+      from openpilot.selfdrive.alpamayo.runtime import worker
+      worker(json.loads(Path(sys.argv[1]).read_text()), sys.argv[2], sys.argv[3])
+    except Exception as exc:
+      record_failure(Path(sys.argv[2]), 'worker', exc)
+      raise
   else:
     main()

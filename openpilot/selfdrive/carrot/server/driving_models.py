@@ -42,6 +42,14 @@ def selection_status(params):
           'internal_build_failed': bool(internal_models.state().get('failed'))}
 
 
+def action_identity(event):
+  model = event.modelV2
+  source = str(model.actionModelSource)
+  if event.valid and source in ('internal', 'usbGpu', 'jetlink') and model.actionModelId:
+    return {'source': source, 'id': str(model.actionModelId)}
+  return None
+
+
 class PublishedModel:
   """Read the newest model action without blocking the web server or retaining a prediction."""
   def __init__(self):
@@ -64,10 +72,7 @@ class PublishedModel:
       event = messaging.recv_one_or_none(self.sock)
       if event is not None:
         self.stamp = event.logMonoTime
-        model = event.modelV2
-        source = str(model.actionModelSource)
-        self.identity = {'source': source, 'id': str(model.actionModelId)} if event.valid and source in (
-          'internal', 'usbGpu', 'jetlink') else None
+        self.identity = action_identity(event)
       if self.stamp > 0 and 0 <= time.monotonic_ns() - self.stamp < 1_000_000_000:
         return self.identity
     except (messaging.IpcError, OSError, RuntimeError, ValueError, AttributeError):
@@ -103,9 +108,14 @@ PUBLISHED_MODEL = web.AppKey('published_driving_model', PublishedModel)
 
 
 async def catalog(_request):
-  rows = [{'id': key, 'name': name, 'size': 'large' if big else 'small',
-           'source': 'sunnypilot' if key in sunny_models.catalog() else 'carrot-wip'}
-          for big, key, name in sunny_models.model_items()]
+  entries = sunny_models.catalog()
+  rows = []
+  for big, key, name in sunny_models.model_items():
+    row = {'id': key, 'name': name, 'size': 'large' if big else 'small',
+           'source': 'sunnypilot' if key in entries else 'carrot-wip'}
+    if source_key := entries.get(key, {}).get('source_key'):
+      row['source_model'] = source_key
+    rows.append(row)
   return web.json_response({'models': rows})
 
 
@@ -153,6 +163,24 @@ async def change(request):
     return web.json_response({'ok': False, 'error': str(exc)}, status=409)
 
 
+async def downloads(request):
+  from openpilot.selfdrive.modeld import model_downloads
+  if request.method in ('GET', 'HEAD'):
+    rows = await asyncio.to_thread(model_downloads.downloaded)
+    return web.json_response({'models': rows}, headers={'Cache-Control': 'no-store'})
+  if request.content_type != 'application/json' or request.headers.get('Sec-Fetch-Site') == 'cross-site':
+    raise web.HTTPForbidden()
+  try:
+    body = await request.json()
+    if not isinstance(body, dict) or set(body) != {'model'} or not isinstance(body['model'], str):
+      raise ValueError('Invalid model')
+    params = device_params()
+    await asyncio.to_thread(model_downloads.remove_download, body['model'], lambda: offroad(params))
+    return web.json_response({'ok': True})
+  except (ValueError, OSError) as exc:
+    return web.json_response({'ok': False, 'error': str(exc)}, status=409)
+
+
 def register(app):
   app[PREPARATION] = ModelPreparation()
   app[PUBLISHED_MODEL] = PublishedModel()
@@ -165,3 +193,5 @@ def register(app):
   app.cleanup_ctx.append(lifecycle)
   app.router.add_get('/api/driving-models/catalog', catalog)
   app.router.add_post('/api/driving-models/selection', change)
+  app.router.add_get('/api/driving-models/downloads', downloads)
+  app.router.add_post('/api/driving-models/downloads/remove', downloads)

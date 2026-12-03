@@ -1,4 +1,5 @@
-"""Display-only ROAD camera classifications. No control services consume this data."""
+"""Display-only, timestamped ROAD and WIDE_ROAD classifications."""
+from dataclasses import dataclass
 import json
 import math
 import os
@@ -7,9 +8,16 @@ import time
 
 import numpy as np
 
+from openpilot.selfdrive.ui.onroad.scene_motion import SceneMotion, compatible_kind
+from openpilot.selfdrive.ui.onroad.scene_flow import CrossingFlow
+from openpilot.selfdrive.ui.onroad.scene_occupancy import camera_clock
+from openpilot.selfdrive.ui.onroad.scene_van import CameraPixels
+from openpilot.selfdrive.ui.onroad.scene_body_results import AsyncBodies, apply_results, exposure, merge_counts
+
 PACKET = Path('/dev/shm/driving-scene-objects.json')
 MODEL = Path(__file__).resolve().parents[2] / 'carrot/web/vendor/bev-detector/efficientdet_lite0.tflite'
 CLASSES = {0: 'person', 1: 'bicycle', 2: 'car', 3: 'motorcycle', 5: 'bus', 7: 'truck'}
+DISPLAY_CLASSES = frozenset(CLASSES.values()) | {'van'}
 
 
 def anchors():
@@ -25,16 +33,75 @@ def anchors():
   return np.array(values, dtype=np.float32)
 
 
+def preview_size(width, height):
+  # NV12 chroma is sampled at half resolution in both dimensions.
+  scale = min(1., 640 / max(width, height))
+  return max(2, 2*round(width*scale/2)), max(2, 2*round(height*scale/2))
+
+
+def detector_input(bgr):
+  import cv2
+
+  height, width = bgr.shape[:2]
+  scale = 320 / max(width, height)
+  w, h = max(1, round(width * scale)), max(1, round(height * scale))
+  image = bgr if (width, height) == (w, h) else cv2.resize(bgr, (w, h))
+  left, top = (320 - w) // 2, (320 - h) // 2
+  if w != 320 or h != 320:
+    image = cv2.copyMakeBorder(image, top, 320 - h - top, left, 320 - w - left, cv2.BORDER_CONSTANT, value=(114, 114, 114))
+  return image, (left, top, w, h)
+
+
+def camera_boxes(boxes, viewport):
+  # Restore normalized xywh in the uncropped sensor image. Preserve clipped
+  # coordinates so a detection in the border cannot acquire a ground contact.
+  left, top, width, height = viewport
+  return (boxes * 320 - [left, top, 0, 0]) / [width, height, width, height]
+
+
+def create_detector():
+  import logging
+  from openpilot.selfdrive.ui.onroad.scene_yolox import YoloDetector
+  try:
+    cpu = YoloDetector()
+  except Exception as exc:  # ONNX Runtime has independent native load/graph exception types.
+    logging.getLogger(__name__).warning('YOLOX unavailable; using EfficientDet: %s', exc)
+    return RoadDetector()
+  if not Path('/TICI').exists():
+    return cpu
+  from openpilot.selfdrive.ui.onroad.scene_chestnut import AutoDetector
+  return AutoDetector(cpu)
+
+
 class RoadDetector:
   def __init__(self):
-    import cv2
-    self.net = cv2.dnn.readNetFromTFLite(np.fromfile(MODEL, dtype=np.uint8))
     self.anchors = anchors()
+    try:
+      from ai_edge_litert.interpreter import Interpreter
+    except ImportError:
+      import cv2
+
+      self.interpreter = None
+      cv2.setNumThreads(2)
+      self.net = cv2.dnn.readNetFromTFLite(np.fromfile(MODEL, dtype=np.uint8))
+    else:
+      self.interpreter = Interpreter(model_path=str(MODEL), num_threads=2)
+      self.interpreter.allocate_tensors()
+      self.input_index = self.interpreter.get_input_details()[0]['index']
+      outputs = {info['name']: info['index'] for info in self.interpreter.get_output_details()}
+      self.output_indices = (outputs['StatefulPartitionedCall:1'], outputs['StatefulPartitionedCall:0'])
 
   def detect(self, bgr):
     import cv2
-    self.net.setInput(cv2.dnn.blobFromImage(bgr, 1., (320, 320), swapRB=True))
-    scores, offsets = self.net.forward(['StatefulPartitionedCall:1', 'StatefulPartitionedCall:0'])
+    bgr, viewport = detector_input(bgr)
+    if self.interpreter is None:
+      self.net.setInput(cv2.dnn.blobFromImage(bgr, 1., (320, 320), swapRB=True))
+      scores, offsets = self.net.forward(['StatefulPartitionedCall:1', 'StatefulPartitionedCall:0'])
+    else:
+      rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+      self.interpreter.set_tensor(self.input_index, rgb[None])
+      self.interpreter.invoke()
+      scores, offsets = (self.interpreter.get_tensor(i) for i in self.output_indices)
     labels = scores[0].argmax(axis=1)
     conf = scores[0, np.arange(len(labels)), labels]
     keep = (conf >= .5) & np.isin(labels, list(CLASSES))
@@ -44,8 +111,12 @@ class RoadDetector:
     dy, dx, dh, dw = offsets[0, keep].T
     center = xy + np.column_stack((dx, dy)) * wh
     extent = np.exp(np.clip(np.column_stack((dw, dh)), -5, 5)) * wh
-    boxes = np.column_stack((center - extent / 2, extent))
-    labels, conf = labels[keep], conf[keep]
+    boxes = camera_boxes(np.column_stack((center - extent / 2, extent)), viewport)
+    # Reject detections supported wholly by letterbox padding.
+    visible = np.all((boxes[:, :2] < 1) & (boxes[:, :2] + boxes[:, 2:] > 0), axis=1)
+    boxes, labels, conf = boxes[visible], labels[keep][visible], conf[keep][visible]
+    if not len(boxes):
+      return []
     indices = cv2.dnn.NMSBoxesBatched(boxes.tolist(), conf.tolist(), labels.tolist(), .49, .45)
     return [(CLASSES[labels[i]], boxes[i]) for i in np.asarray(indices).flatten()[:24]]
 
@@ -64,22 +135,32 @@ def project(box, size, inverse, height):
   return None
 
 
+def fresh_packet(packet, now, boot):
+  return (0 <= now - packet['eof'] * 1e-9 < .65
+          and ('bootEof' not in packet or 0 <= boot - packet['bootEof'] * 1e-9 < .65))
+
+
 def read_scene(now):
   try:
     with PACKET.open('rb') as f:
       packet = json.loads(f.read(32768))
-    if not 0 <= now - packet['eof'] * 1e-9 < .65:
+    boot = camera_clock()
+    previous = packet.get('previousPair')
+    if previous is not None and fresh_packet(previous, now, boot):
+      packet = previous
+    if not fresh_packet(packet, now, boot):
       return (), (), ()
+    apply_results(packet, now, boot)
     objects = []
     for item in packet['objects'][:24]:
       kind, d, y, *extra = item
       heading = extra[0] if extra else None
-      if kind in CLASSES.values() and 1 <= d <= 65 and abs(y) <= 18 and (heading is None or math.isfinite(heading)):
+      if kind in DISPLAY_CLASSES and 1 <= d <= 65 and abs(y) <= 18 and (heading is None or math.isfinite(heading)):
         objects.append((kind, d, y, heading))
     arms = tuple(tuple((x,z) for x,z in line) for line in packet.get('junction', [])[:8]
                  if 2 <= len(line) <= 16 and all(math.isfinite(x) and math.isfinite(z) and abs(x)<75 and abs(z)<110 for x,z in line))
     unplaced = tuple((kind, count) for kind, count in packet.get('unplaced', {}).items()
-                     if kind in CLASSES.values() and type(count) is int and 0 < count <= 24)
+                     if kind in DISPLAY_CLASSES and type(count) is int and 0 < count <= 24)
     return tuple(objects), arms, unplaced
   except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError):
     return (), (), ()
@@ -89,75 +170,264 @@ def read_objects(now):
   return read_scene(now)[0]
 
 
+@dataclass
+class LensFrame:
+  name: str
+  frame: int
+  boot_eof: int
+  stamp: float
+  image: np.ndarray
+  size: tuple[int, int]
+  inverse: np.ndarray | None
+  calibration: tuple
+  focal_length: float
+  ego: tuple | None
+  source: CameraPixels | None = None
+  body_slots: dict | None = None
+
+
+def resized_bgr(buf, width, height, crop=None):
+  import cv2
+  raw = np.frombuffer(buf.data, dtype=np.uint8)
+  rows, stride, uv = buf.height, buf.stride, buf.uv_offset
+  y = raw[:rows*stride].reshape(rows, stride)[:, :buf.width]
+  chroma = raw[uv:uv+rows//2*stride].reshape(rows//2, stride//2, 2)[:, :buf.width//2]
+  if crop is not None:
+    x0, y0, x1, y1 = crop
+    y = y[y0:y1, x0:x1]
+    chroma = chroma[y0//2:y1//2, x0//2:x1//2]
+  return cv2.cvtColorTwoPlane(cv2.resize(y, (width, height)), cv2.resize(chroma, (width//2, height//2)), cv2.COLOR_YUV2BGR_NV12)
+
+
+def camera_geometry(sm, name, size, frame_id, boot_eof):
+  from openpilot.common.transformations.camera import DEVICE_CAMERAS, view_frame_from_device_frame
+  from openpilot.common.transformations.orientation import rot_from_euler
+  service = 'roadCameraState' if name == 'road' else 'wideRoadCameraState'
+  state, calib = sm[service], sm['liveCalibration']
+  config = DEVICE_CAMERAS.get((str(sm['deviceState'].deviceType), str(state.sensor)))
+  correction = tuple(calib.wideFromDeviceEuler) if name == 'wide' else ()
+  if (not all(sm.valid[k] and sm.alive[k] for k in ('deviceState', 'liveCalibration', service))
+      or abs(frame_id - state.frameId) > 2 or abs(boot_eof - state.timestampEof) > 120_000_000
+      or config is None or calib.calStatus != 'calibrated' or len(calib.height) != 1 or not .5 <= calib.height[0] <= 3
+      or len(calib.rpyCalib) != 3 or (name == 'wide' and len(correction) != 3)
+      or not all(math.isfinite(v) and abs(v) <= 1 for v in (*calib.rpyCalib, *correction))):
+    return None, (), 0.
+  lens = config.ecam if name == 'wide' else config.fcam
+  if lens.size != size or lens.focal_length <= 0:
+    return None, (), 0.
+  rotation = rot_from_euler(calib.rpyCalib)
+  if correction:
+    rotation = rot_from_euler(correction) @ rotation
+  return (np.linalg.inv(lens.intrinsics @ view_frame_from_device_frame @ rotation),
+          (*calib.rpyCalib, *correction, calib.height[0]), lens.focal_length)
+
+
+class Lens:
+  def __init__(self, name, client, subtypes=None):
+    self.subtypes = subtypes
+    self.name, self.client = name, client
+    self.tracker = SceneMotion()
+    self.flow = CrossingFlow()
+    self.previous_frame = self.previous_calibration = None
+    self.previous_clocks = None
+    self.next_connect = 0.
+
+  def capture(self, sm, occupancy):
+    client = self.client
+    if not client.is_connected():
+      if time.monotonic() < self.next_connect:
+        return None
+      self.next_connect = time.monotonic() + 1.
+      if not client.connect(False):
+        return None
+    buf = client.recv(timeout_ms=8)
+    if buf is None:
+      return None
+    frame, boot_eof = int(client.frame_id), int(client.timestamp_eof)
+    age = camera_clock() - boot_eof * 1e-9
+    if not 0 <= age < .25 or frame == self.previous_frame:
+      return None
+    # camerad EOF includes suspend. Python carState, livePose and UI use monotonic.
+    stamp = time.monotonic() - age
+    sm.update(0)
+    size = (buf.width, buf.height)
+    inverse, calib, focal = camera_geometry(sm, self.name, size, frame, boot_eof)
+    if self.name == 'road':
+      if inverse is None:
+        occupancy.invalidate()
+      else:
+        occupancy.offer(buf, stamp, boot_eof, inverse, calib[-1], focal, resized_bgr)
+    ego = None
+    cs, pose = sm['carState'], sm['livePose']
+    if (all(sm.valid[k] and sm.alive[k] and abs(stamp - sm.logMonoTime[k]*1e-9) < .15 for k in ('carState', 'livePose'))
+        and cs.canValid and (cs.gearShifter == 'drive' or (cs.standstill and abs(cs.vEgo) < .1))
+        and pose.inputsOK and pose.sensorsOK and pose.posenetOK and pose.angularVelocityDevice.valid):
+      ego = cs.vEgo, pose.angularVelocityDevice.z
+    image = resized_bgr(buf, *preview_size(*size))
+    source = CameraPixels.capture(buf, frame, boot_eof) if self.subtypes and not self.subtypes.disabled else None
+    if buf.frame_id != frame:
+      return None
+    return LensFrame(self.name, frame, boot_eof, stamp, image, size, inverse, calib, focal, ego, source)
+
+  def classify(self, frame, detector):
+    previous = self.previous_calibration
+    calib = frame.calibration
+    clocks_match = True
+    if self.previous_clocks is not None:
+      last_eof, last_stamp = self.previous_clocks
+      elapsed = (frame.boot_eof - last_eof) * 1e-9
+      # CLOCK_BOOTTIME advances through suspend. A fresh exposure after wake
+      # must not inherit a pre-suspend track even when monotonic hardly moved.
+      clocks_match = 0 < elapsed <= .85 and abs(elapsed - (frame.stamp-last_stamp)) <= .08
+    if (not previous or not calib or not clocks_match or frame.frame <= self.previous_frame or
+        abs(calib[-1] - previous[-1]) > .025 or any(abs(v-p) > .004 for v, p in zip(calib[:-1], previous[:-1], strict=True))):
+      self.tracker = SceneMotion()
+      self.flow = CrossingFlow()
+    self.previous_frame, self.previous_calibration = frame.frame, calib
+    self.previous_clocks = frame.boot_eof, frame.stamp
+    objects, placed_boxes, unplaced = [], [], {}
+    unscored, pending_bodies = set(), set()
+    detect_frame = getattr(detector, 'detect_frame', None)
+    detections = detect_frame(frame) if detect_frame else detector.detect(frame.image)
+    if self.subtypes is not None:
+      detections = self.subtypes.refine(frame, detections, unscored)
+    slots = getattr(frame, 'body_slots', None)
+    for index, (kind, box) in enumerate(detections):
+      x, y, w, h = box
+      # A clipped foot or peripheral fisheye pixel does not give reliable ground position.
+      u, v = x + w/2, y + h
+      calibrated = frame.inverse is not None and x >= 0 and x + w <= 1
+      if frame.name == 'wide':
+        radius = math.hypot((u-.5)*frame.size[0], (v-.5)*frame.size[1])
+        calibrated = calibrated and radius <= .6 * frame.focal_length
+      point = project(box, frame.size, frame.inverse, calib[-1]) if calibrated else None
+      if point:
+        if slots is not None and index in slots:
+          slots[index] = len(objects)
+        if index in unscored:
+          pending_bodies.add(len(objects))
+        objects.append((kind, *point))
+        placed_boxes.append(box)
+      else:
+        if slots is not None and index in slots:
+          slots[index] = kind
+        unplaced[kind] = unplaced.get(kind, 0) + 1
+    tracks = self.tracker.update(objects, frame.stamp, frame.ego, pending_bodies)
+    return self.flow.update(frame, placed_boxes, tracks), unplaced
+
+
+def combine(observations):
+  # Exposures that disagree in time cannot be fused as one moment. Keep the newest.
+  newest = max(o[0].boot_eof for o in observations)
+  current = sorted((o for o in observations if newest - o[0].boot_eof <= 80_000_000), key=lambda o: o[0].name != 'road')
+  primary = current[0][1]
+  objects = list(primary)
+  secondary_targets = {}
+  unplaced = dict(current[0][2])
+  if len(current) == 2:
+    _, secondary, image_only = current[1]
+    used = set()
+
+    def same_position(candidate, reference):
+      kind, distance, lateral, _ = candidate
+      k, d, y, _ = reference
+      return compatible_kind(k, kind) and abs(distance-d) < 1.5+.07*d and abs(lateral-y) < .65+.025*d
+
+    for j, item in enumerate(secondary):
+      kind, distance, lateral, wide_heading = item
+      # One-to-one, compatible duplicates use ROAD's higher angular resolution.
+      close = [(math.hypot(distance-ref[1], lateral-ref[2]), i) for i, ref in enumerate(primary) if same_position(item, ref)]
+      matches = [m for m in close if m[1] not in used]
+      if matches:
+        index = min(matches)[1]
+        used.add(index)
+        if kind == 'van' and len(matches) == 1:
+          objects[index] = ('van', *primary[index][1:])
+        unique = len(close) == 1 and sum(same_position(other, primary[index]) for other in secondary) == 1
+        if unique:
+          secondary_targets[j] = index
+        if wide_heading is not None and unique:
+          road_heading = primary[index][3]
+          if road_heading is None:
+            objects[index] = (*objects[index][:3], wide_heading)
+          elif math.cos(road_heading - wide_heading) < .5:
+            objects[index] = (*objects[index][:3], None)
+      else:
+        secondary_targets[j] = len(objects)
+        objects.append(item)
+    unplaced = merge_counts(unplaced, image_only)
+  # The oldest contributing observation determines expiry, even when a network call finishes late.
+  oldest = min((o[0] for o in current), key=lambda f: f.boot_eof)
+  packet = {'frame': oldest.frame, 'eof': round(oldest.stamp*1e9), 'bootEof': oldest.boot_eof,
+            'sources': {f.name: [f.frame, f.boot_eof] for f, _, _ in current}, 'objects': objects[:24], 'unplaced': unplaced}
+  packet['lensCounts'] = {f.name: {'placed': len(tracks), 'imageOnly': sum(image_only.values())}
+                          for f, tracks, image_only in current}
+  if any(getattr(f, 'body_slots', None) for f, _, _ in current):
+    refs = []
+    for lens_index, (frame, _, _) in enumerate(current):
+      slots = []
+      for box_index, target in (getattr(frame, 'body_slots', None) or {}).items():
+        if lens_index == 1 and type(target) is int:
+          target = secondary_targets.get(target)
+        if isinstance(target, str) or (type(target) is int and 0 <= target < 24):
+          slots.append((box_index, target))
+      refs.append((exposure(frame), slots))
+    packet['bodyRefs'] = refs
+    packet['bodyCounts'] = [group for _, _, group in current]
+  return packet
+
+
 def main():
   import cv2
   from msgq.visionipc import VisionIpcClient, VisionStreamType
   from openpilot.cereal import messaging
-  from openpilot.common.transformations.camera import DEVICE_CAMERAS, view_frame_from_device_frame
-  from openpilot.common.transformations.orientation import rot_from_euler
+  from openpilot.selfdrive.ui.onroad.scene_junction import JunctionView
+  from openpilot.selfdrive.ui.onroad.scene_occupancy import SceneOccupancy
 
   os.nice(15)
   cores = os.sched_getaffinity(0) & {0, 1, 2, 3}
   if cores:
     os.sched_setaffinity(0, cores)
   cv2.setNumThreads(1)
-  detector = RoadDetector()
-  from openpilot.selfdrive.ui.onroad.scene_motion import SceneMotion
-  from openpilot.selfdrive.ui.onroad.scene_junction import JunctionView
-  tracker, junction = SceneMotion(), JunctionView()
-  sm = messaging.SubMaster(['liveCalibration', 'deviceState', 'roadCameraState', 'carState', 'livePose', 'gpsLocation', 'gpsLocationExternal'])
-  camera = VisionIpcClient('camerad', VisionStreamType.VISION_STREAM_ROAD, True)
-  while not camera.connect(False):
-    time.sleep(.5)
+  detector, subtypes, junction, occupancy = create_detector(), AsyncBodies(), JunctionView(), SceneOccupancy()
+  sm = messaging.SubMaster(['liveCalibration', 'deviceState', 'roadCameraState', 'wideRoadCameraState',
+                            'carState', 'livePose', 'gpsLocation', 'gpsLocationExternal'])
+  lenses = [Lens(name, VisionIpcClient('camerad', stream, True), subtypes)
+            for name, stream in (('road', VisionStreamType.VISION_STREAM_ROAD), ('wide', VisionStreamType.VISION_STREAM_WIDE_ROAD))]
   temporary = PACKET.with_suffix('.tmp')
-  previous_frame = previous_calibration = None
+  previous_pair = None
   while True:
-    time.sleep(.25)
-    buf = camera.recv(timeout_ms=50)
-    sm.update(0)
-    if buf is None:
-      continue
-    eof = camera.timestamp_eof
-    if not 0 <= time.monotonic() - eof * 1e-9 < .25:
-      continue
-    calib = sm['liveCalibration']
-    config = DEVICE_CAMERAS.get((str(sm['deviceState'].deviceType), str(sm['roadCameraState'].sensor)))
-    inverse = None
-    if (all(sm.valid[s] and sm.alive[s] for s in ('liveCalibration','deviceState','roadCameraState')) and config is not None
-        and (buf.width, buf.height) == (config.fcam.width, config.fcam.height) and calib.calStatus == 'calibrated'
-        and len(calib.height) == 1 and .5 <= calib.height[0] <= 3 and len(calib.rpyCalib) == 3
-        and np.isfinite(calib.rpyCalib).all()):
-      inverse = np.linalg.inv(config.fcam.intrinsics @ view_frame_from_device_frame @ rot_from_euler(calib.rpyCalib))
-    raw = np.frombuffer(buf.data, dtype=np.uint8)
-    rows, stride, uv = buf.height, buf.stride, buf.uv_offset
-    y = raw[:rows*stride].reshape(rows, stride)[:, :buf.width]
-    chroma = raw[uv:uv+rows//2*stride].reshape(rows//2, stride//2, 2)[:, :buf.width//2]
-    image = cv2.cvtColorTwoPlane(cv2.resize(y, (320, 320)), cv2.resize(chroma, (160, 160)), cv2.COLOR_YUV2BGR_NV12)
-    objects, unplaced = [], {}
-    for kind, box in detector.detect(image):
-      position = project(box, (buf.width, rows), inverse, calib.height[0]) if inverse is not None else None
-      if position:
-        objects.append((kind, *position))
+    started = time.monotonic()
+    occupancy.poll(started)
+    frames = [(lens, frame) for lens in lenses if (frame := lens.capture(sm, occupancy)) is not None]
+    observations = []
+    backends = {}
+    for lens, frame in frames:
+      if camera_clock() - frame.boot_eof * 1e-9 >= .65:
+        continue
+      observations.append((frame, *lens.classify(frame, detector)))
+      backends[frame.name] = getattr(detector, 'last_backend', 'cpu')
+      packet = combine(observations)
+      packet['detectorBackends'] = {name: backends[name] for name in packet['sources']}
+      if camera_clock() - packet['bootEof'] * 1e-9 >= .65:
+        continue
+      try:
+        packet['junction'] = junction.update(sm, packet['eof']*1e-9)
+      except (OSError, RuntimeError, ValueError, OverflowError):
+        packet['junction'] = []
+      # Keep the last complete pair visible during the gap between the two inferences.
+      # If it expires mid-inference, the reader can immediately switch to the fresh single lens.
+      if len(packet['sources']) == 2:
+        previous_pair = packet
+      elif len(frames) == 2 and previous_pair and fresh_packet(previous_pair, time.monotonic(), camera_clock()):
+        packet['previousPair'] = previous_pair
       else:
-        unplaced[kind] = unplaced.get(kind, 0) + 1
-    frame = camera.frame_id
-    calibration = np.array([*calib.rpyCalib, calib.height[0]]) if inverse is not None else None
-    if (previous_frame is not None and frame <= previous_frame or calibration is None or previous_calibration is None
-        or np.max(np.abs(calibration[:3] - previous_calibration[:3])) > .004 or abs(calibration[3] - previous_calibration[3]) > .025):
-      tracker = SceneMotion()
-    previous_frame, previous_calibration = frame, calibration
-    ego = None
-    cs, pose = sm['carState'], sm['livePose']
-    if (all(sm.valid[k] and sm.alive[k] and abs(eof-sm.logMonoTime[k]) < 150_000_000 for k in ('carState', 'livePose'))
-        and cs.canValid and cs.gearShifter == 'drive' and pose.inputsOK and pose.sensorsOK and pose.posenetOK and pose.angularVelocityDevice.valid):
-      ego = cs.vEgo, pose.angularVelocityDevice.z
-    tracked = tracker.update(objects, eof*1e-9, ego)
-    try:
-      arms = junction.update(sm, eof*1e-9)
-    except (OSError, RuntimeError, ValueError, OverflowError):
-      arms = []
-    temporary.write_text(json.dumps({'frame': camera.frame_id, 'eof': eof, 'objects': tracked, 'junction': arms, 'unplaced': unplaced}))
-    temporary.replace(PACKET)
+        previous_pair = None
+      temporary.write_text(json.dumps(packet))
+      temporary.replace(PACKET)
+    # Alternate inference priority when one camera consumes the entire frame budget.
+    lenses.reverse()
+    time.sleep(max(.025, .25 - (time.monotonic()-started)))
 
 
 if __name__ == '__main__':

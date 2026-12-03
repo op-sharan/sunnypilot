@@ -37,6 +37,8 @@ def test_both_device_huds_render_egpu_badge_with_shared_runtime_state():
     for state in ("active", "loading", "error", "compile_pending", "not_compiled", "ready"):
       assert repr(state) in badge_source
     assert "eGPU REBOOT" in badge_source
+    assert "if state == 'error' and ui_state.lat2v_no_plan:" in badge_source
+    assert "tr('lat2v unavailable')" in badge_source
 
 
 def test_ui_state_reads_modeld_egpu_active_param():
@@ -73,7 +75,7 @@ def test_modeld_refreshes_hotplug_state_after_startup():
   assert "usbgpu_present_now = usbgpu_present()" in source
   assert 'put_bool_nonblocking("UsbGpuPresent", usbgpu_present_now)' in source
   assert "lat2v.set_connected(usbgpu_present_now)" in source
-  assert 'put_bool_nonblocking("UsbGpuCompiled", lat2v_qualified if lat2v_requested else bool(sunny_big or usbgpu_compiled_path() is not None))' in source
+  assert 'put_bool_nonblocking("UsbGpuCompiled", lat2v_installed if lat2v_requested else bool(sunny_big or usbgpu_compiled_path() is not None))' in source
 
 
 def test_modeld_waits_for_a_remembered_egpu_to_enumerate():

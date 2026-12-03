@@ -13,6 +13,21 @@ REAR_SOURCES = {
 }
 
 
+def set_display_rear_slots(ret, adrv, ccnc):
+  """Copy a visible object's paired coordinates from one fresh OEM display slot per side."""
+  for side, prefix in (("LR", "displayRearLeft"), ("RR", "displayRearRight")):
+    # ADRV state 4 hides the slot. CCNC state 4 is a white car.
+    for source, visible in ((adrv, REAR_SOURCES["ADRV_0x1ea"][1]), (ccnc, REAR_SOURCES["CCNC_0x162"][1])):
+      if not source or source[side + "_DETECT"] not in visible:
+        continue
+      distance, lateral = source[side + "_DETECT_DISTANCE"], source[side + "_DETECT_LATERAL"]
+      # Both DBCs use tenths. Raw 249 is the display plateau and 250 is a special distance.
+      if 0 < distance < 25.5 and 0 < lateral <= 12.7 and round(distance * 10) not in (249, 250):
+        setattr(ret, prefix + "Distance", distance)
+        setattr(ret, prefix + "Lateral", lateral)
+        break
+
+
 def _fresh(parser, name, address, size, now):
   if parser is None:
     return False
@@ -66,13 +81,20 @@ def rear_lane_change_blocks(camera, bsm, sources):
 
 
 
-def tbt_bsd_inputs(bsm, now):
-  """Fresh OEM right BSD only; corner distance/display slots have no authority."""
+def oem_bsd_indicator(bsm, now, side):
+  """Return the physical blind-spot indicator, or None when its report is unavailable."""
   name = "BLINDSPOTS_REAR_CORNERS"
   if not _fresh(bsm, name, 0x1BA, 24, now):
-    return False, True
+    return None
   values = bsm.vl.get(name, {})
-  fields = ("FR_INDICATOR", "INDICATOR_RIGHT_TWO", "INDICATOR_RIGHT_FOUR")
+  fields = (("FL_INDICATOR", "INDICATOR_LEFT_TWO", "INDICATOR_LEFT_FOUR") if side == "LEFT" else
+            ("FR_INDICATOR", "INDICATOR_RIGHT_TWO", "INDICATOR_RIGHT_FOUR"))
   if any(key not in values for key in fields):
-    return False, True
-  return True, any(values[key] != 0 for key in fields)
+    return None
+  return any(values[key] != 0 for key in fields)
+
+
+def tbt_bsd_inputs(bsm, now):
+  """Fresh OEM right BSD only; corner distance/display slots have no authority."""
+  blocked = oem_bsd_indicator(bsm, now, "RIGHT")
+  return (False, True) if blocked is None else (True, blocked)

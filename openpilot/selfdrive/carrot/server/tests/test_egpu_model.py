@@ -1,4 +1,5 @@
 import asyncio
+from datetime import datetime
 import importlib.util
 import json
 from pathlib import Path
@@ -38,11 +39,59 @@ def test_live_recovery_status_overrides_old_failure_without_offering_reboot(feat
   assert not result['can_restart'] and not result['active']
 
 
+def test_connected_gpu_waits_for_first_output(feature, monkeypatch):
+  flags = {'UsbGpuHardwareSeen', 'UsbGpuPresent', 'UsbGpuLoading', 'IsOnroad'}
+  params = SimpleNamespace(get_bool=flags.__contains__)
+  monkeypatch.setattr(feature.sunny_models, 'key_for', lambda *args: None)
+  monkeypatch.setattr(feature.sunny_models, 'internal_primary', lambda *args: False)
+  waiting = feature.build_status_payload(params)
+  assert waiting['state'] == 'gpu_warming' and not waiting['active']
+  flags.add('UsbGpuStartupFailed')
+  assert feature.build_status_payload(params)['state'] == 'error'
+  flags.difference_update({'UsbGpuLoading', 'UsbGpuStartupFailed'})
+  flags.add('UsbGpuActive')
+  assert feature.build_status_payload(params)['active']
+
+
+def test_sunny_boot_selection_takes_precedence_over_light_preset(feature, tmp_path, monkeypatch):
+  sunny = feature.sunny_models
+  monkeypatch.setenv('CARROT_BIG_MODEL_DIR', str(tmp_path))
+  sunny.save('big', sunny.ETCW_CHOICE)
+  sunny.freeze_boot()
+  sunny.model_file(sunny.ETCW).touch()
+  monkeypatch.setattr(feature, 'active_manifest', lambda: pytest.fail('legacy preset consulted for sunny graph'))
+  flags = {'UsbGpuHardwareSeen', 'UsbGpuLoading', 'UsbGpuPresent', 'IsOnroad'}
+  params = SimpleNamespace(get_bool=flags.__contains__)
+  card = feature.build_status_payload(params)
+  assert card['model_id'] == sunny.ETCW and card['state'] == 'gpu_warming'
+  assert sunny.catalog()[sunny.ETCW]['name'] in card['display_name']
+  assert not card['active'] and not card['can_restart']
+  for runtime in (None, {'source': 'internal', 'id': 'cd210'}, {'source': 'jetlink', 'id': sunny.ETCW},
+                  {'source': 'usbGpu', 'id': 'light-speed-2'}):
+    feature.published_status(card, runtime)
+    assert not card['active']
+    assert card['alternate_source'] == (runtime['source'] if runtime else None)
+  feature.published_status(card, {'source': 'usbGpu', 'id': sunny.ETCW})
+  assert card['active'] and card['state'] == 'installed' and card['alternate_source'] is None
+  flags.discard('UsbGpuLoading')
+  flags.add('UsbGpuStartupFailed')
+  card = feature.build_status_payload(params)
+  assert not card['active'] and card['state'] == 'error'
+  sunny.model_file(sunny.ETCW).unlink()
+  assert feature.build_status_payload(params)['error_code'] == 'model_missing'
+
+
 def test_active_gpu_wins_over_recovery_status(feature, monkeypatch):
   monkeypatch.setattr(feature, 'read_egpu_recovery', lambda: {'state': 'ready'})
   params = SimpleNamespace(get_bool=lambda key: key in ('UsbGpuHardwareSeen', 'UsbGpuActive'))
   result = feature.build_status_payload(params)
   assert result['active'] and result['recovery'] == {}
+
+
+def test_completed_model_change_does_not_inherit_another_recovery_status(feature, monkeypatch):
+  monkeypatch.setattr(feature, 'read_egpu_recovery', lambda: {'state': 'stopped', 'model_sha256': 'b' * 64, 'failure_code': 'usb'})
+  card = payload(feature)
+  assert card['state'] == 'compiled' and card['recovery'] == {}
 
 
 def test_reading_requires_a_fresh_valid_model_message(monkeypatch):
@@ -160,6 +209,14 @@ def test_unidentified_update_does_not_borrow_old_model_details(feature, tmp_path
   assert result["compiled"] is False
 
 
+def test_downloading_card_does_not_inherit_installed_models_runtime_error(feature, tmp_path, monkeypatch):
+  write_big_model_status(tmp_path, 'downloading', model_id='new-model', sha256='b' * 64)
+  monkeypatch.setattr(feature, 'read_egpu_recovery', lambda: {'state': 'stopped'})
+  params = SimpleNamespace(get_bool=lambda key: key in {'UsbGpuHardwareSeen', 'UsbGpuStartupFailed'})
+  card = feature.build_status_payload(params)
+  assert (card['state'], card['error_code'], card['recovery']) == ('downloading', None, {})
+
+
 def test_no_status_uses_verified_active_model(feature):
   result = payload(feature)
   assert result["model_id"] == "old-model"
@@ -226,19 +283,35 @@ def test_compile_restart_rejects_blocked_model_without_reboot(feature, monkeypat
   assert not writes
 
 
-def test_diagnostic_download_preserves_original_failure_after_reboot(feature, tmp_path):
+@pytest.mark.parametrize('boot, scope, parked', [('today', 'previous', False), ('yesterday', 'current', True), ('', 'unknown', True)])
+def test_diagnostic_download_preserves_original_failure_after_reboot(feature, tmp_path, monkeypatch, boot, scope, parked):
+  from openpilot.selfdrive.modeld import egpu_worker_progress
+  models = feature.driving_models
+  monkeypatch.setattr(egpu_worker_progress, 'boot_identity', lambda: boot)
+  monkeypatch.setattr(models, 'device_params', lambda: SimpleNamespace(get_bool=lambda key: parked and key == 'IsOffroad'))
+  active = {'source': 'internal', 'id': 'other-model'}
+  bridge = SimpleNamespace(get_usbgpu_device=lambda: None if parked else SimpleNamespace(speed_mbps=5000))
+  monkeypatch.setitem(sys.modules, 'openpilot.system.hardware.usbgpu', bridge)
+  reader = SimpleNamespace(read=lambda offroad: None if offroad else active)
+  request = SimpleNamespace(query={'sha256': 'a' * 64}, app={models.PUBLISHED_MODEL: reader})
   folder = tmp_path / 'precompiled' / ('a' * 64)
   folder.mkdir(parents=True)
   (folder / 'installed.json').write_text(json.dumps({'pickle': {'sha256': 'b' * 64}}))
   failure = {'pickle_sha256': 'b' * 64, 'boot_id': 'yesterday', 'rejected': True,
              'phase': 'inference', 'error': 'ValueError: invalid precompiled model output'}
   (folder / 'last_failure.json').write_text(json.dumps(failure | {'unrelated_private_data': 'do not export'}))
-  response = asyncio.run(feature.api_diagnostics(None))
+  response = asyncio.run(feature.api_diagnostics(request))
   assert response.status == 200 and response.headers['Cache-Control'] == 'no-store'
   assert 'attachment' in response.headers['Content-Disposition']
-  assert json.loads(response.text)['failure'] == failure
+  data = json.loads(response.text)
+  assert data['failure'] == {**failure, 'boot_scope': scope, 'error_code': 'runtime', 'runtime_sha256': None}
+  assert data['current_action'] == (None if parked else active) and data['offroad'] == parked
+  assert data['bridge_mbps'] == (None if parked else 5000) and datetime.fromisoformat(data['exported_at']).utcoffset().total_seconds() == 0
+  request.query['sha256'] = 'c' * 64
+  assert asyncio.run(feature.api_diagnostics(request)).status == 404
+  request.query.clear()  # legacy unqualified URL on a generic model
   (folder / 'installed.json').write_text(json.dumps({'pickle': {'sha256': 'c' * 64}}))
-  assert asyncio.run(feature.api_diagnostics(None)).status == 404
+  assert asyncio.run(feature.api_diagnostics(request)).status == 404
 
 
 def test_lat2v_export_distinguishes_pending_request_from_current_driver(feature, tmp_path, monkeypatch):
@@ -246,20 +319,146 @@ def test_lat2v_export_distinguishes_pending_request_from_current_driver(feature,
   models = feature.driving_models
   monkeypatch.setattr(models, 'device_params', lambda: None)
   monkeypatch.setattr(models, 'selection_status', lambda _: dict(boot={'large': 'etcw'}, next={'large': 'etcw'}, offroad=False,
-                      lat2v_park_block='offroad', lat2v_install={'state': 'waiting_recordings'}))
+                      lat2v_park_block='offroad', lat2v_install={'state': 'preparing'}))
   monkeypatch.setattr(install, 'ROOT', tmp_path)
   monkeypatch.setattr(install, 'complete', lambda: True)
-  monkeypatch.setattr(install, 'ready', lambda: False)
+  monkeypatch.setattr(install, 'replay_passed', lambda: False)
   bridge = SimpleNamespace(get_usbgpu_device=lambda: SimpleNamespace(speed_mbps=5000))
   monkeypatch.setitem(sys.modules, 'openpilot.system.hardware.usbgpu', bridge)
   (tmp_path/'replay-result.json').write_text('{"old":"result"}')
+  monkeypatch.setattr(install, 'STATUS', tmp_path/'status.json')
+  install.STATUS.write_text('{"step":"waiting_egpu","time":100,"voltage_mv":685,"current_ma":1,"power_fault":false}')
+  previous = tmp_path/'output'/'old-123'
+  previous.mkdir(parents=True)
+  (previous/'worker-error.json').write_text('{"type":"ValueError","detail":"failed during initialization","time_ns":456}')
   current = {'source': 'usbGpu', 'id': 'sunny-28-24-b42fec8f40'}
-  request = SimpleNamespace(app={models.PUBLISHED_MODEL: SimpleNamespace(read=lambda _: current)})
+  monkeypatch.setattr(feature, 'lat2v_process_snapshot', lambda parked: (None, current))
+  request = SimpleNamespace(query={}, app={models.PUBLISHED_MODEL: SimpleNamespace(read=lambda _: current)})
   response = asyncio.run(feature.api_lat2v_diagnostics(request))
   data = json.loads(response.text)
-  assert data['current_action'] == current and data['installation']['state'] == 'waiting_recordings'
+  assert data['current_action'] == current and data['installation']['state'] == 'preparing'
   assert data['package_complete'] and not data['gpu_replay_passed'] and data['replay'] is None
+  assert data['parked_replay_power'] == {'time': 100, 'voltage_mv': 685, 'current_ma': 1, 'power_fault': False}
+  assert data['last_worker_attempt'] is None
+  assert data['last_failed_worker_attempt']['worker-error']['detail'] == 'failed during initialization'
+  assert data['last_failed_worker_attempt']['same_boot'] is False
   assert data['bridge_mbps'] == 5000 and 'lat2v-diagnostics.json' in response.headers['Content-Disposition']
+  monkeypatch.setattr(feature, '_lat2v_card', lambda: True)
+  legacy = asyncio.run(feature.api_diagnostics(request))
+  assert json.loads(legacy.text) == data and 'lat2v-diagnostics.json' in legacy.headers['Content-Disposition']
+
+
+def test_lat2v_ready_and_engaged_is_not_a_failed_gpu(feature, monkeypatch):
+  from openpilot.selfdrive.alpamayo import install
+  monkeypatch.setattr(feature, '_lat2v_card', lambda: True)
+  monkeypatch.setattr(install, 'ready', lambda: True)
+  flags = {'UsbGpuHardwareSeen', 'Lat2vWaitingDisengaged', 'IsEngaged'}
+  card = feature.build_status_payload(SimpleNamespace(get_bool=flags.__contains__))
+  assert card['state'] == 'waiting_disengaged' and not card['active'] and card['error_code'] is None
+  feature.published_status(card, {'source': 'internal', 'id': 'cd210'})
+  assert card['state'] == 'waiting_disengaged' and not card['active']
+  feature.published_status(card, {'source': 'usbGpu', 'id': 'lat2v'})
+  assert card['state'] == 'installed' and card['active']
+
+
+def test_lat2v_diagnostics_select_one_boot_and_omit_private_crash_data(feature, tmp_path):
+  from openpilot.selfdrive.alpamayo.shadowd import record_failure
+  for folder in ['earlier-999', 'boot-20', 'boot-9']:
+    (tmp_path/folder).mkdir()
+  assert feature.lat2v_attempt_history(tmp_path, 'other') == (None, None)
+  with pytest.raises(ValueError) as exc:
+    raise ValueError('test error')
+  record_failure(tmp_path/'boot-20', 'worker', exc.value)
+  (tmp_path/'boot-9'/'ready.json').write_text('{}')
+  attempt, failure = feature.lat2v_attempt_history(tmp_path, 'boot')
+  assert attempt['started_ns'] == 20 and not attempt['warmup_completed']
+  assert attempt['worker-error']['detail'] == 'test error'
+  assert failure == {**attempt, 'same_boot': True}
+  (tmp_path/'boot-30').mkdir()
+  latest, retained = feature.lat2v_attempt_history(tmp_path, 'boot')
+  assert latest == {'started_ns': 30, 'warmup_completed': False} and retained == failure
+  assert feature.lat2v_attempt_history(tmp_path, 'new', include_previous_boot=True) == (None, {**failure, 'same_boot': False})
+  (tmp_path/'report.json').write_text(json.dumps({'event': {'name': 'alpamayod', 'exitcode': 1, 'time': 123,
+                                                           'dongle_id': 'private'}, 'payload': {'private': True}}))
+  assert feature.recent_process_exits(tmp_path) == [{'name': 'alpamayod', 'exit_code': 1, 'unix_time': 123}]
+
+
+def test_lat2v_card_distinguishes_failed_retried_and_ready_attempts(feature, tmp_path, monkeypatch):
+  from openpilot.common import big_model_catalog
+  from openpilot.selfdrive.alpamayo import install
+  monkeypatch.setattr(feature, '_lat2v_card', lambda: True)
+  monkeypatch.setattr(install, 'ready', lambda: True)
+  monkeypatch.setattr(install, 'ROOT', tmp_path)
+  monkeypatch.setattr(big_model_catalog, 'boot_id', lambda: 'current')
+  params = SimpleNamespace(get_bool={'UsbGpuHardwareSeen', 'UsbGpuLoading'}.__contains__)
+  def state():
+    return feature.build_status_payload(params)['state']
+  output = tmp_path/'output'
+  failed = output/'previous-100'
+  failed.mkdir(parents=True)
+  (failed/'worker-error.json').write_text('{"time_ns": 102}')
+  assert state() == 'lat2v_warming'
+  failed.rename(output/'current-100')
+  assert state() == 'lat2v_unavailable'
+  retry = output/'current-200'
+  retry.mkdir()
+  assert state() == 'lat2v_retrying'
+  gpu = {'stage': 'device_verified', 'arch': 'gfx1200', 'vram_bytes': 8176 << 20, 'time_ns': 250}
+  (retry/'gpu-startup.json').write_text(json.dumps(dict(gpu, private='excluded')))
+  assert feature.build_status_payload(params)['gpu_stage'] == 'device_verified'
+  assert feature.lat2v_attempt_history(output, 'current')[0]['gpu_startup'] == gpu
+  marker = output/'current-100'/'supervisor-error.json'
+  def stopped(detail):
+    marker.write_text(json.dumps(dict(type='WorkerStopped', detail=detail, time_ns=102)))
+  stopped('Device health stopped inference')
+  assert feature.build_status_payload(params)['last_health_stop'] == 'unspecified'
+  stopped('Device health stopped inference: wideRoadCameraState frequency out of range')
+  timed_out = SimpleNamespace(get_bool={'UsbGpuHardwareSeen', 'UsbGpuStartupFailed'}.__contains__)
+  card = feature.build_status_payload(timed_out)
+  assert (card['state'], card['last_health_stop']) == ('lat2v_unavailable', 'wideRoadCameraState')
+  stopped('Device health stopped inference: deviceState thermalStatus=red')
+  assert feature.build_status_payload(params)['last_health_stop'] == 'deviceState thermalStatus'
+  stopped('Inference worker exited')
+  assert feature.build_status_payload(params)['last_health_stop'] is None
+  marker.write_text(json.dumps(dict(type='RuntimeError', detail='Shadow resource reserve reached', time_ns=102)))
+  assert feature.build_status_payload(params)['last_health_stop'] == 'ram_or_disk'
+  for resource in ('system_ram', 'recording_disk'):
+    failure = dict(type='ResourceShortage', resource=resource, available_bytes=123, required_bytes=456, time_ns=102)
+    marker.write_text(json.dumps(dict(failure, private='excluded')))
+    assert feature.build_status_payload(params)['last_health_stop'] == resource
+    assert feature.lat2v_attempt_history(output, 'current')[1]['supervisor-error'] == failure
+  stopped('Small-model health stopped inference: modelV2 invalid or stale')
+  assert feature.build_status_payload(params)['last_health_stop'] == 'modelV2'
+  (retry/'ready.json').write_text('{}')
+  assert state() == 'lat2v_waiting_plan'
+  card = feature.build_status_payload(params)
+  feature.published_status(card, {'source': 'usbGpu', 'id': 'lat2v'})
+  assert card['active'] and card['state'] == 'installed'
+  assert card['gpu_stage'] is None
+  (output/'current-90000000000').mkdir()
+  assert feature.build_status_payload(timed_out)['gpu_stage'] is None
+  assert feature.build_status_payload(timed_out)['last_health_stop'] is None
+  assert state() == 'lat2v_warming'
+
+
+@pytest.mark.parametrize('age,wanted', [(0, True), (2_000_000_000, False)])
+def test_process_snapshot_keeps_exit_separate_from_action(feature, monkeypatch, age, wanted):
+  from openpilot import cereal
+  from openpilot.cereal import log
+  now = 3_000_000_000
+  manager = log.Event.new_message(logMonoTime=now-age, valid=True)
+  manager.init('managerState').processes = [{'name': 'alpamayod', 'shouldBeRunning': True, 'running': False, 'exitCode': 1},
+                                           {'name': 'modeld', 'shouldBeRunning': True, 'running': True}]
+  model = log.Event.new_message(logMonoTime=now, valid=True)
+  model.init('modelV2').actionModelSource = 'internal'
+  model.modelV2.actionModelId = 'cd210'
+  bus = SimpleNamespace(sub_sock=lambda service, **kw: service, recv_one={'managerState': manager, 'modelV2': model}.get)
+  monkeypatch.setattr(cereal, 'messaging', bus, raising=False)
+  monkeypatch.setattr(feature.time, 'monotonic_ns', lambda: now)
+  state, action = feature.lat2v_process_snapshot(False)
+  assert action == {'id': 'cd210', 'source': 'internal'}
+  assert (state['not_running'] if state else None) == ([{'name': 'alpamayod', 'exit_code': 1}] if wanted else None)
+  assert feature.lat2v_process_snapshot(True)[1] is None
 
 
 @pytest.mark.parametrize('flag', [None, 'IsOnroad', 'IsEngaged', 'UsbGpuActive', 'UsbGpuLoading', 'no_offroad'])
@@ -390,6 +589,35 @@ def test_library_retired_entry_cannot_be_selected(feature, monkeypatch, tmp_path
   assert not (tmp_path / 'selection.json').exists()
 
 
+def test_device_local_download_routes(feature, monkeypatch, tmp_path):
+  from aiohttp import web
+  from aiohttp.test_utils import TestClient, TestServer
+  from openpilot.common import sunny_models as sunny
+  from openpilot.selfdrive.carrot.server import driving_models
+  flags = {'IsOffroad'}
+  monkeypatch.setenv('CARROT_BIG_MODEL_DIR', str(tmp_path))
+  monkeypatch.setattr(driving_models, 'device_params', lambda: SimpleNamespace(get_bool=flags.__contains__))
+  weights = sunny.model_file(sunny.ETCW)
+  weights.parent.mkdir()
+  weights.write_bytes(b'weights')
+  async def run():
+    app = web.Application()
+    driving_models.register(app)
+    path = '/api/driving-models/downloads'
+    body = {'model': sunny.ETCW}
+    async with TestClient(TestServer(app)) as client:
+      assert (await (await client.get(path)).json())['models'][0]['bytes'] == 7
+      assert (await client.post(path+'/remove', json=body, headers={'Sec-Fetch-Site':'cross-site'})).status == 403
+      flags.add('IsOnroad')
+      assert (await client.post(path+'/remove', json=body)).status == 409
+      assert weights.is_file()
+      flags.remove('IsOnroad')
+      assert (await client.post(path+'/remove', json={'model':'../'})).status == 409
+      assert (await client.post(path+'/remove', json=body)).status == 200
+      assert (await (await client.get(path)).json()) == {'models': []}
+  asyncio.run(run())
+
+
 def test_web_model_selector_without_egpu(feature, monkeypatch, tmp_path):
   from aiohttp import web
   from aiohttp.test_utils import TestClient, TestServer
@@ -429,7 +657,10 @@ def test_web_model_selector_without_egpu(feature, monkeypatch, tmp_path):
         return status['library']['selector']
       models = (await (await client.get('/api/driving-models/catalog')).json())['models']
       groups = {size: [r['id'] for r in models if r['source'] == 'sunnypilot' and r['size'] == size] for size in ('small', 'large')}
-      assert (len(groups['small']), len(groups['large'])) == (79, 25)
+      assert (len(groups['small']), len(groups['large'])) == (79, 26)
+      variant, = [r for r in models if r.get('source_model') == sunny.ETCW]
+      assert variant['id'] in groups['large'] and variant['id'] != sunny.ETCW
+      assert sunny.ETCW in groups['large']
       assert [r['id'] for r in models if r['size'] == 'small' and r['source'] == 'carrot-wip'] == ['cd210', 'mrlv2', 'rebel']
       assert (await state())['scene'] == -1
       assert (await change('scene', 2)).status == 200 and (await state())['scene'] == 2
@@ -476,7 +707,7 @@ def test_web_model_selector_without_egpu(feature, monkeypatch, tmp_path):
         assert selected['boot'][size] != selected['next'][size]
       assert (await change('large', 'flip-flop')).status == 202
       await app[driving_models.PREPARATION].task
-      assert (await state())['next'] == {'primary': 'internal', 'small': groups['small'][0], 'large': 'flip-flop'}
+      assert (await state())['next'] == {'primary': 'auto', 'small': groups['small'][0], 'large': 'flip-flop'}
       assert not (await state())['lat2v_install']
       result = await change('large', sunny.LAT2V)
       assert result.status == 202 and (await result.json())['lat2v_install'] == {'state': 'queued'}
@@ -484,12 +715,12 @@ def test_web_model_selector_without_egpu(feature, monkeypatch, tmp_path):
       assert queued['lat2v_install'] == {'state': 'queued'} and queued['next']['large'] == sunny.LAT2V
       request_id = sunny.lat2v_request()['id']
       assert (await change('large', sunny.LAT2V)).status == 202 and sunny.lat2v_request()['id'] == request_id
-      sunny.update_lat2v_request(request_id, 'waiting_egpu')
-      assert (await state())['lat2v_install'] == {'state': 'waiting_egpu'}
+      sunny.update_lat2v_request(request_id, 'preparing')
+      assert (await state())['lat2v_install']['state'] == 'preparing'
       sunny.update_lat2v_request(request_id, 'saved', verified=lambda: True)
       saved = await state()
       assert not saved['lat2v_install'] and saved['next']['large'] == 'lat2v'
-      assert saved['boot']['large'] == 'n16' and saved['next']['primary'] == 'internal'
+      assert saved['boot']['large'] == 'n16' and saved['next']['primary'] == 'auto'
       from openpilot.selfdrive.alpamayo import install as lat2v_install
       monkeypatch.setattr(lat2v_install, 'ready', lambda: True)
       result = await change('large', sunny.LAT2V)

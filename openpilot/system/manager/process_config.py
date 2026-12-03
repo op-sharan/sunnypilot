@@ -4,7 +4,7 @@ import importlib.util
 
 from openpilot.cereal import car
 from openpilot.common.params import Params
-from openpilot.common.sunny_models import lat2v_install_requested
+from openpilot.common.sunny_models import lat2v_enabled, lat2v_install_requested
 from openpilot.system.hardware import PC, TICI
 from openpilot.system.manager.process import PythonProcess, NativeProcess, DaemonProcess
 
@@ -23,21 +23,11 @@ def formosalink_enabled(started: bool, params: Params, CP: car.CarParams) -> boo
   return params.get_bool("FormosaLinkEnabled")
 
 
-def lat2v_enabled(started: bool, params: Params, CP: car.CarParams) -> bool:
-  if not started or CP.notCar:
-    return False
-  from openpilot.common import sunny_models
-  if sunny_models.key_for(True, True) != sunny_models.LAT2V or sunny_models.internal_primary(True):
-    return False
-  from openpilot.system.hardware import HARDWARE
-  from openpilot.selfdrive.alpamayo.install import ready
-  from openpilot.system.hardware.usbgpu import get_usbgpu_device
-  bridge = get_usbgpu_device()
-  return HARDWARE.get_device_type() == 'mici' and bridge is not None and bridge.speed_mbps >= 5000 and ready()
-
-
 def lat2v_chinese_subtitles(started: bool, params: Params, CP: car.CarParams) -> bool:
   if not started or params.get("LanguageSetting") not in ("main_zh-CHT", "zh-CHT", "main_zh-CHS", "zh-CHS"):
+    return False
+  # Captions belong to an accepted plan. Leave host memory to the loader until stable plans exist.
+  if not (params.get_bool("UsbGpuActive") or params.get_bool("Lat2vWaitingDisengaged")):
     return False
   from openpilot.selfdrive.alpamayo.install import subtitles_ready
   return lat2v_enabled(started, params, CP) and subtitles_ready()
@@ -115,6 +105,24 @@ def only_onroad(started: bool, params: Params, CP: car.CarParams) -> bool:
 def signal_color_observer(started: bool, params: Params, CP: car.CarParams) -> bool:
   from openpilot.selfdrive.modeld.signal_color_shadow import requested
   return started and requested()
+
+
+def driving_scene_objects(started: bool, params: Params, CP: car.CarParams) -> bool:
+  if not started:
+    return False
+  # This second camera detector only supplies display classifications. On a C4,
+  # give lat2v the host RAM during initial loading; the ordinary 3D view still renders.
+  if params.get_bool("UsbGpuLoading") and lat2v_enabled(started, params, CP):
+    return False
+  view = params.get("DrivingSceneView", return_default=True)
+  if view in (0, 2):
+    return True
+  if view == 1:
+    return False
+  from openpilot.system.hardware import HARDWARE
+  from openpilot.selfdrive.ui.layout_profile import device_layout, large_display_layout
+  style = device_layout("c4") if HARDWARE.get_device_type() == 'mici' else large_display_layout()
+  return bool(style["scene_style"])
 
 
 def only_offroad(started: bool, params: Params, CP: car.CarParams) -> bool:
@@ -207,7 +215,7 @@ procs = [
   PythonProcess("qcomgpsd", "openpilot.system.qcomgpsd.qcomgpsd", qcomgps, enabled=TICI, spawn=True),
   PythonProcess("navd", "openpilot.selfdrive.navd.navd", only_onroad),
   PythonProcess("sceneobjectd", "openpilot.selfdrive.ui.onroad.scene_objects",
-                lambda started, params, CP: started and params.get_int("DrivingSceneView") == 2, enabled=TICI, spawn=True),
+                driving_scene_objects, enabled=TICI, spawn=True),
   PythonProcess("mapsd", "openpilot.selfdrive.navigation.mapsd", only_onroad),
   PythonProcess("pandad", "openpilot.selfdrive.pandad.pandad", always_run),
   PythonProcess("paramsd", "openpilot.selfdrive.locationd.paramsd", only_onroad),

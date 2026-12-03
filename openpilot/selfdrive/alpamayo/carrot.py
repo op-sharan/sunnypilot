@@ -71,7 +71,11 @@ class WaitingForRecordings(ValueError):
     self.inventory = inventory
 
 
-def guarded(command, offroad, progress, env=None, *, mode):
+# Asius documents up to 30 minutes for cold graph compilation. This parked watchdog is per step.
+REPLAY_IDLE_TIMEOUT = 40 * 60
+
+
+def guarded(command, offroad, progress, env=None, *, mode, idle_timeout=None):
   from openpilot.selfdrive.alpamayo.install import ROOT, STATUS
   # Bind the installer, package manager and verifier to this parking session.
   if not offroad():
@@ -83,6 +87,8 @@ def guarded(command, offroad, progress, env=None, *, mode):
     runner = [sys.executable, '-m', 'openpilot.selfdrive.alpamayo.carrot', str(os.getpid()), mode,
               json.dumps(command), json.dumps({k: v for k, v in (env or {}).items() if os.environ.get(k) != v})]
     child = subprocess.Popen(runner, start_new_session=True, stdout=log, stderr=log)
+    last_progress = time.monotonic()
+    last_step = None
     try:
       while child.poll() is None:
         if not offroad():
@@ -90,8 +96,15 @@ def guarded(command, offroad, progress, env=None, *, mode):
         try:
           state = json.loads(STATUS.read_bytes())
           notify(progress, state.get('phase', 'installing'), state['text'], state.get('received', 0), state.get('total'))
+          if idle_timeout is not None and state.get('step') == 'verify':
+            step = (state['text'], state.get('stage'), state.get('completed'))
+            if step != last_step:
+              last_progress, last_step = time.monotonic(), step
         except (OSError, ValueError, KeyError):
           pass
+        if idle_timeout is not None and time.monotonic()-last_progress >= idle_timeout:
+          detail = last_step[0] if last_step else 'Starting parked replay'
+          raise ValueError(f'No verification progress for {int(idle_timeout)} s: {detail}')
         time.sleep(.25)
       if child.returncode:
         try:
@@ -109,18 +122,17 @@ def guarded(command, offroad, progress, env=None, *, mode):
         try:
           child.wait(timeout=3)
         except subprocess.TimeoutExpired:
-          with suppress(ProcessLookupError):
-            os.killpg(child.pid, signal.SIGKILL)
-          child.wait()
+          pass
+        # A compiler or GPU worker may outlive its supervisor after SIGTERM.
+        with suppress(ProcessLookupError):
+          os.killpg(child.pid, signal.SIGKILL)
+        child.wait()
 
 
 def prepare_selection(offroad, progress=None):
   from openpilot.common.params import Params
   from openpilot.system.hardware import HARDWARE
-  from openpilot.system.hardware.usbgpu import get_usbgpu_device
   from openpilot.selfdrive.alpamayo import install
-  from openpilot.selfdrive.alpamayo.shadowd import worker_environment
-  from openpilot.system.hardware.hw import Paths
 
   if HARDWARE.get_device_type() != 'mici':
     raise ValueError('lat2v requires a comma four')
@@ -130,8 +142,9 @@ def prepare_selection(offroad, progress=None):
     return mode is not None and offroad() and strictly_parked(params, mode)
   if not parked():
     raise ValueError('Waiting for a confirmed parking session to prepare lat2v')
-  if not install.complete():
+  if not install.ready():
     install.ROOT.mkdir(parents=True, exist_ok=True)
+    (install.ROOT/'installed').unlink(missing_ok=True)
     install.status('prepare', 'Preparing pinned lat2v runtime and model')
     guarded([sys.executable, '-m', 'openpilot.selfdrive.alpamayo.install'], parked, progress, mode=mode)
   if not install.subtitles_ready():
@@ -141,14 +154,39 @@ def prepare_selection(offroad, progress=None):
       if not parked():
         raise
       install.status('subtitles', 'Chinese subtitles unavailable; using original model text')
+
+
+def replay_parked():
+  """Optional recording diagnostic, independent of the next-boot selection."""
+  from openpilot.common.params import Params
+  from openpilot.selfdrive.alpamayo import install
+  from openpilot.selfdrive.alpamayo.shadowd import worker_environment
+  from openpilot.system.hardware.usbgpu import get_usbgpu_device, get_usbgpu_power_status
+  from openpilot.system.hardware.hw import Paths
+  params = Params()
+  mode = parking_mode(params)
+  def parked(*, wait=False):
+    return mode is not None and strictly_parked(params, mode, wait=wait) and not sunny_models.lat2v_request()
+  if not sunny_models.lat2v_supported() or not parked(wait=True) or not install.ready():
+    raise ValueError('Park the C4 and finish installing lat2v before replay')
   bridge = get_usbgpu_device()
   if bridge is None or bridge.speed_mbps < 5000:
     raise ValueError('lat2v downloaded; connect a powered 5 Gbps Chestnut to verify')
-  if not install.ready():
+  if not install.replay_passed():
+    # USB bus power can keep the bridge visible when the GPU's switched 12 V is off.
+    # Bridges without readable telemetry still use the existing PCIe/inference checks.
+    try:
+      supply = get_usbgpu_power_status()
+    except (OSError, RuntimeError, ImportError, ValueError):
+      supply = None
+    if supply is not None and (problem := supply.supply_problem()):
+      detail = f'Waiting for eGPU power: {problem}'
+      install.status('waiting_egpu', detail, voltage_mv=supply.voltage_mv, current_ma=supply.current_ma, power_fault=supply.fault)
+      raise ValueError(detail)
     config = json.loads(install.CONFIG.read_bytes())
-    install.status('verify', 'lat2v: parked C4 camera replay on RX 9060')
+    install.status('verify', 'Finding paired C4 recordings', phase='verifying', stage='scan')
     command = [config['python'], '-m', 'openpilot.selfdrive.alpamayo.qualify', Paths.log_root()]
-    guarded(command, parked, progress, worker_environment(config, Path(config['cache'])), mode=mode)
+    guarded(command, parked, None, worker_environment(config, Path(config['cache'])), mode=mode, idle_timeout=REPLAY_IDLE_TIMEOUT)
     if not parked():
       raise ValueError('Ignition changed before lat2v verification completed')
     install.write(install.ROOT/'qualified', install.qualification_id()+'\n')
@@ -172,6 +210,7 @@ class CarrotPlan:
     self.state = BigModelState(time.monotonic()) if connected else None
     self.params.put_bool('UsbGpuActive', False)
     self.params.put_bool('UsbGpuLoading', connected)
+    self.params.put_bool('Lat2vWaitingDisengaged', False)
     self.params.put_bool('UsbGpuStartupFailed', False)
     sunny_models.mark_load(True, None)
 
@@ -216,10 +255,12 @@ class CarrotPlan:
       m.alpamayoReasoning = self.selector.reasoning
     if self.state.state != old:
       active = self.state.state == BigModelState.ACTIVE
+      failed = self.state.state == BigModelState.FAILED
       self.params.put_bool('UsbGpuActive', active)
       self.params.put_bool('UsbGpuLoading', False)
-      self.params.put_bool('UsbGpuStartupFailed', not active)
-      sunny_models.mark_load(True, None if active else sunny_models.LAT2V)
+      self.params.put_bool('UsbGpuStartupFailed', failed)
+      self.params.put_bool('Lat2vWaitingDisengaged', self.state.state == BigModelState.WAITING)
+      sunny_models.mark_load(True, sunny_models.LAT2V if failed else None)
 
 
 def run_parked(parent, mode, command, environment):
@@ -241,4 +282,8 @@ def run_parked(parent, mode, command, environment):
 
 
 if __name__ == '__main__':
+  if sys.argv[1:] == ['--replay']:
+    with sunny_models.choice_lock():
+      replay_parked()
+    sys.exit(0)
   sys.exit(run_parked(int(sys.argv[1]), sys.argv[2], json.loads(sys.argv[3]), json.loads(sys.argv[4])))

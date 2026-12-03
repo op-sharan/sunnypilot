@@ -20,7 +20,7 @@ for (const language of ["ko", "en"]) {
       return elements.get(id);
     } };
     globalThis.getUIText = (key, fallback) => strings[key] || fallback;
-    const status = { available: true, state: "error", error_code: "rejected", rejection: {
+    const status = { available: true, state: "error", sha256: "a".repeat(64), error_code: "rejected", rejection: {
       blocked: true, can_request: false, reason: "device_restart_required", phase: "boot_validation", error: "RuntimeError: Device hang detected",
     } };
     CarrotEgpuModel.render(status);
@@ -96,7 +96,7 @@ test("delivery failures explain automatic recovery and installed files do not im
   assert.equal(elements.get("btnEgpuCompileRestart").hidden, true);
   CarrotEgpuModel.render({ available: true, state: "installed", compiled: true, active: false });
   assert.equal(elements.get("egpuModelState").textContent, "Package installed");
-  assert.match(elements.get("egpuModelDetail").textContent, /selector.*producing predictions/);
+  assert.equal(elements.get("egpuModelDetail").textContent, "This package is available on the device.");
   assert.doesNotMatch(elements.get("egpuModelState").textContent, /running/);
   assert.equal(elements.get("btnEgpuCompileRestart").hidden, true);
   CarrotEgpuModel.render({ available: true, state: "compiled", compiled: true, active: true });
@@ -124,14 +124,51 @@ test("delivery failures explain automatic recovery and installed files do not im
   CarrotEgpuModel.render({ available: true, state: "recovery_ready", compiled: true, active: false });
   assert.equal(elements.get("egpuModelState").textContent, "eGPU READY");
   assert.match(elements.get("egpuModelDetail").textContent, /Test calculations passed.*internal model/);
-  CarrotEgpuModel.render({ available: true, state: "recovery_stopped", compiled: true, active: false });
+  const sha = "a".repeat(64);
+  CarrotEgpuModel.render({ available: true, state: "recovery_stopped", sha256: sha, compiled: true, active: false, recovery: {failure_code: "usb"} });
   assert.match(elements.get("egpuModelDetail").textContent, /internal model.*parked/);
+  assert.match(elements.get("egpuModelRecovery").textContent, /Communication.*interrupted/);
+  const diagnostics = elements.get("egpuModelDiagnostics");
+  assert.equal(diagnostics.hidden, false);
+  for (const base of ["https://example.test/", "https://example.test/api/v1/devices/test/carrot/"]) {
+    assert.equal(new URL(diagnostics.href, base).href, base + "api/egpu/model/diagnostics?sha256=" + sha);
+  }
+  CarrotEgpuModel.render({ available: true, state: "error", model_id: "lat2v", error_code: "runtime" });
+  assert.equal(diagnostics.hidden, false);
+  assert.equal(diagnostics.download, "lat2v-diagnostics.json");
+  assert.equal(diagnostics.href, "./api/egpu/model/lat2v/diagnostics");
+  for (const [state, title] of [["lat2v_retrying", "Retrying lat2v after an error"],
+                               ["lat2v_waiting_plan", "lat2v warmup complete · waiting for plans"]]) {
+    CarrotEgpuModel.render({ available: true, state, model_id: "lat2v", compiled: true, active: false });
+    assert.equal(elements.get("egpuModelState").textContent, title);
+    assert.match(elements.get("egpuModelDetail").textContent, /internal model continues driving/i);
+    assert.equal(diagnostics.hidden, false);
+  }
+  const stopped = { available: true, model_id: "lat2v", state: "lat2v_unavailable", last_health_stop: "unspecified" };
+  CarrotEgpuModel.render(stopped);
+  assert.match(elements.get("egpuModelDetail").textContent, /health check stopped the previous attempt\.$/);
+  CarrotEgpuModel.render({ ...stopped, last_health_stop: "wideRoadCameraState" });
+  assert.match(elements.get("egpuModelDetail").textContent, /\(wideRoadCameraState\)$/);
+  for (const [source, text] of [["system_ram", /system RAM\.$/], ["recording_disk", /recording disk\.$/],
+                                ["ram_or_disk", /did not record which\.$/]]) {
+    CarrotEgpuModel.render({ ...stopped, last_health_stop: source });
+    assert.match(elements.get("egpuModelDetail").textContent, text);
+  }
+  CarrotEgpuModel.render({ ...stopped, state: "installed", active: true });
+  assert.doesNotMatch(elements.get("egpuModelDetail").textContent, /previous attempt/);
+  for (const [gpu_stage, message] of [["device_verified", /identified the AMD GPU/], ["weights_verified", /verified its weights on the AMD GPU/]]) {
+    CarrotEgpuModel.render({ ...stopped, gpu_stage });
+    assert.match(elements.get("egpuModelDetail").textContent, message);
+    assert.equal(elements.get("egpuModelState").textContent, "No usable lat2v plan");
+  }
   CarrotEgpuModel.render({ available: true, state: "error", error_code: "future_code", detail: "internal stack trace" });
+  assert.equal(diagnostics.hidden, true);
   assert.match(elements.get("egpuModelDetail").textContent, /screenshot/);
   assert.doesNotMatch(elements.get("egpuModelDetail").textContent, /future_code|stack trace/);
-  CarrotEgpuModel.render({ available: true, state: "error", error_code: "rejected", compiled: false, can_restart: false });
+  CarrotEgpuModel.render({ available: true, state: "error", sha256: sha, error_code: "rejected", compiled: false, can_restart: false });
   assert.equal(elements.get("btnEgpuCompileRestart").hidden, true);
   assert.equal(elements.get("egpuModelDiagnostics").hidden, false);
+  assert.equal(diagnostics.download, "egpu-diagnostics.json");
   assert.match(elements.get("egpuModelDetail").textContent, /download the diagnostics/);
   CarrotEgpuModel.render({ available: true, state: "compiled", compiled: true, active: true });
   assert.equal(elements.get("egpuModelDiagnostics").hidden, true);

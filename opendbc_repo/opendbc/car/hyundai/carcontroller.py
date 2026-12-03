@@ -19,7 +19,7 @@ from opendbc.car.hyundai.hyundaicanfd import CanBus
 from opendbc.car.hyundai.values import HyundaiFlags, Buttons, CarControllerParams, CAR, CAN_GEARS, HyundaiExtFlags, uses_ev6_adas_torque
 from opendbc.car.interfaces import CarControllerBase
 from opendbc.car.vehicle_model import VehicleModel
-from opendbc.car.hyundai.values import get_pedal_interceptor_params
+from opendbc.car.hyundai.values import get_pedal_interceptor_params, has_hda2_cluster
 from opendbc.car.pedal_interceptor import PedalInterceptor
 from openpilot.common.filter_simple import MyMovingAverage
 
@@ -228,6 +228,9 @@ class CarController(CarControllerBase):
     self.CAN = CanBus(CP)
     self.params = CarControllerParams(CP)
     self.ev6_adas_torque = uses_ev6_adas_torque(CP)
+    self.ioniq5_camera_torque = (CP.carFingerprint == CAR.HYUNDAI_IONIQ_5 and CP.steerControlType == "torque"
+                                 and bool(CP.flags & HyundaiFlags.CANFD_HDA2) and bool(CP.flags & HyundaiFlags.CAMERA_SCC)
+                                 and not bool(CP.flags & HyundaiFlags.ANGLE_CONTROL))
     self.default_steer_max = EV6_LOW_SPEED_TORQUE_MAX if self.ev6_adas_torque else self.params.STEER_MAX
     self.low_speed_steer_reserve = LowSpeedSteerReserve()
     self.reserve_supported = supports_reserve(CP)
@@ -248,9 +251,9 @@ class CarController(CarControllerBase):
                            if CP.flags & HyundaiFlags.CANFD and CP.openpilotLongitudinalControl else None)
     self.apply_torque_last = 0
     self.car_fingerprint = CP.carFingerprint
-    self.ev6_adas_display = (self.car_fingerprint == CAR.KIA_EV6 and bool(CP.flags & HyundaiFlags.CANFD_HDA2)
-                             and CP.openpilotLongitudinalControl)
-    self.cluster_corners = EV6ClusterCorners() if self.ev6_adas_display else None
+    self.hda2_cluster_display = has_hda2_cluster(CP) and CP.openpilotLongitudinalControl
+    self.ev6_adas_display = self.hda2_cluster_display and self.car_fingerprint == CAR.KIA_EV6
+    self.cluster_corners = EV6ClusterCorners() if self.hda2_cluster_display else None
     self.ev6_mode0_display = bool(self.ev6_adas_display and not CP.flags & HyundaiFlags.CAMERA_SCC and self.CAN.ECAN == self.CAN.offset + 1)
     self.ev6_indicator_tick = (0, 0, False)
     self.raw_display_corners = None
@@ -437,10 +440,17 @@ class CarController(CarControllerBase):
       self.params.STEER_DELTA_UP, self.params.STEER_DELTA_DOWN = self.low_speed_steer_reserve.rates(
         requested=max(-reserve_max, min(new_torque, reserve_max)), previous=self.apply_torque_last, base=self.params.STEER_MAX,
         up=self.steerDeltaUpOrg, down=self.steerDeltaDownOrg)
-      if self.CP.carFingerprint == CAR.KIA_SORENTO_2024:
-        # Panda can see new driver torque before the host's low-speed ramp reaches it.
-        # Grow torque at the factory rate even while using the reserve.
+      if (self.CP.carFingerprint == CAR.KIA_SORENTO_2024 or
+          (self.CP.carFingerprint == CAR.KIA_EV6 and self.CP.flags & HyundaiFlags.CANFD_HDA2 and self.CP.flags & HyundaiFlags.CAMERA_SCC)):
+        # Panda can see driver torque or wheel-speed changes before the host.
+        # Keep each increase within the factory rate even while using the reserve.
         self.params.STEER_DELTA_UP = self.steerDeltaUpOrg
+    if self.ioniq5_camera_torque:
+      # The camera LFA path must stay within the base Panda envelope even
+      # when a saved manual tune or low-speed reserve requests more torque.
+      reserve_max = min(reserve_max, self.default_steer_max)
+      self.params.STEER_DELTA_UP = min(self.params.STEER_DELTA_UP, self.steerDeltaUpOrg)
+      self.params.STEER_DELTA_DOWN = self.steerDeltaDownOrg
     apply_torque = apply_driver_steer_torque_limits(new_torque, self.apply_torque_last, CS.out.steeringTorque,
                                                    self.params, steer_max=reserve_max)
 
@@ -693,9 +703,9 @@ class CarController(CarControllerBase):
 
       # LFA and HDA icons
       if self.frame % 5 == 0 and (not hda2 or hda2_long or camera_scc):
-        ev6_adas_hud = hda2_long and not camera_scc and self.car_fingerprint == CAR.KIA_EV6
+        cluster_adas_hud = self.hda2_cluster_display and not camera_scc
         # The HDA2 longitudinal whitelist permits the 32-byte 0x161 on local bus 0 only.
-        can_send_161 = not ev6_adas_hud or self.CAN.ECAN == self.CAN.offset
+        can_send_161 = not cluster_adas_hud or self.CAN.ECAN == self.CAN.offset
         can_sends.extend(hyundaicanfd.create_lfahda_cluster(
           self.packer, CS, self.CAN, CC.longActive, CC.latActive,
           suppress_camera_auto_disengage=bool(camera_scc and self.car_fingerprint in (
@@ -706,7 +716,8 @@ class CarController(CarControllerBase):
         ))
         if not camera_scc and can_send_161:
           can_sends.extend(hyundaicanfd.create_lfa_icon_non_camera_scc(
-            self.packer, CS, self.CAN, CC, ev6_hud=ev6_adas_hud,
+            self.packer, CS, self.CAN, CC, ev6_hud=cluster_adas_hud, now_nanos=now_nanos,
+            require_stock=cluster_adas_hud and not self.ev6_adas_display,
           ))
 
       # blinkers
@@ -735,8 +746,9 @@ class CarController(CarControllerBase):
           ))
           if hda2:
             can_sends.extend(hyundaicanfd.create_adrv_messages(self.CP, self.packer, self.CAN, self.frame,
-                                                              CS.cp if self.ev6_adas_display and CS.out.canValid else None, now_nanos=now_nanos,
-                                                              corners=corners, changing=changing if self.ev6_mode0_display else 0))
+                                                              CS.cp if self.hda2_cluster_display and CS.out.canValid else None, now_nanos=now_nanos,
+                                                              corners=corners, changing=changing if self.ev6_mode0_display else 0,
+                                                              centering_state=CS.out if self.hda2_cluster_display and CC.latActive else None))
           else:
             can_sends.extend(hyundaicanfd.create_fca_warning_light(self.CP, self.packer, self.CAN, self.frame))
         if self.frame % 2 == 0:

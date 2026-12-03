@@ -64,13 +64,36 @@ def test_filtered_speed_cannot_hide_fast_raw_speed():
 
 
 def torque_fixture(monkeypatch, enabled=True, cp=None):
-  controller, cs, cc, settings = setup_controller(monkeypatch, angle=False, camera=False, cp_override=cp)
+  camera_scc = cp is not None and bool(cp.flags & HyundaiFlags.CAMERA_SCC)
+  controller, cs, cc, settings = setup_controller(monkeypatch, angle=False, camera=False, cp_override=cp, camera_scc_mode=int(camera_scc))
   # Fixture CP is generic: this test explicitly selects supported Hyundai torque control.
   controller.reserve_supported = True
   settings['LowSpeedSteerReserve'] = int(enabled)
   cs.out = state()
   cc.actuators.torque = 1.5
   return controller, cs, cc, settings
+
+
+@pytest.mark.parametrize('reserve', [False, True])
+@pytest.mark.parametrize('desire,sign', [(0, -1), (3, 1), (4, -1)])
+def test_ioniq5_camera_lfa_manual_rates(monkeypatch, reserve, desire, sign):
+  model = CAR.HYUNDAI_IONIQ_5
+  flags = HyundaiFlags.CANFD | HyundaiFlags.CANFD_HDA2 | HyundaiFlags.CAMERA_SCC
+  cp = structs.CarParams(brand='hyundai', carFingerprint=model, flags=int(flags), steerControlType='torque',
+                         wheelbase=model.config.specs.wheelbase, steerRatio=model.config.specs.steerRatio)
+  cp.lateralTuning.init('torque')
+  controller, cs, cc, settings = torque_fixture(monkeypatch, enabled=reserve, cp=cp)
+  settings.update(HyundaiCameraSCC=2, CustomSteerDeltaUp=5, CustomSteerDeltaDown=5, CustomSteerDeltaUpLC=3)
+  cs.MainMode_ACC, cs.LFA_ICON = True, 1
+  cc.hudControl.modelDesire = desire
+  cc.actuators.torque = sign * 1.5
+  def wire_torque():
+    _, messages = step(controller, cs, cc)
+    payload, = [data for addr, data, bus in messages if addr == 0x12a and bus == 0]
+    return sign * (((int.from_bytes(payload, 'little') >> 41) & 0x7ff) - 1024)
+  assert [wire_torque() for _ in range(150)] == [min(270, 2*n) for n in range(1, 151)]
+  cc.actuators.torque = 0
+  assert [wire_torque() for _ in range(90)] == list(range(267, -1, -3))
 
 
 def ev6_adas_controller(monkeypatch, enabled=False):
@@ -159,20 +182,19 @@ def test_ev6_adas_scope(model, hda2, extra, protocol, expected):
 
 
 @pytest.mark.parametrize('sign', [-1, 1])
-@pytest.mark.parametrize('camera_scc', [False, True])
-def test_sorento_reserve_reaches_target_at_factory_rise_rate(monkeypatch, sign, camera_scc):
-  model = CAR.KIA_SORENTO_2024
+@pytest.mark.parametrize('model,camera_scc', [(CAR.KIA_SORENTO_2024, False), (CAR.KIA_SORENTO_2024, True), (CAR.KIA_EV6, True)])
+def test_reserve_reaches_target_at_factory_rise_rate(monkeypatch, sign, model, camera_scc):
   flags = HyundaiFlags.CANFD | (HyundaiFlags.CANFD_HDA2 | HyundaiFlags.CAMERA_SCC if camera_scc else 0)
   cp = structs.CarParams(brand='hyundai', carFingerprint=model, flags=int(flags),
                          steerControlType='torque', wheelbase=model.config.specs.wheelbase, steerRatio=model.config.specs.steerRatio)
   cp.lateralTuning.init('torque')
-  controller, cs, cc, settings = torque_fixture(monkeypatch, enabled=False, cp=cp)
-  settings['HkgPhase1Assist'] = 1
+  controller, cs, cc, settings = torque_fixture(monkeypatch, enabled=model == CAR.KIA_EV6, cp=cp)
+  settings['HkgPhase1Assist'] = int(model == CAR.KIA_SORENTO_2024)
   cc.actuators.torque = sign * 1.5
   previous = 0
   for _ in range(250):
     _, messages = step(controller, cs, cc)
-    payload = next(data for addr, data, _ in messages if addr == 0x12a)
+    payload, = [data for addr, data, bus in messages if addr == 0x12a and bus == 0]
     torque = ((int.from_bytes(payload, 'little') >> 41) & 0x7ff) - 1024
     assert 0 <= sign * (torque - previous) <= 2
     previous = torque

@@ -2,7 +2,24 @@ from types import SimpleNamespace
 
 import pytest
 
-from opendbc.car.hyundai.rear_gap import REAR_INPUT_MAX_AGE_NS, rear_distance_blocks, rear_lane_change_blocks
+from opendbc.car.hyundai.rear_gap import REAR_INPUT_MAX_AGE_NS, rear_distance_blocks, rear_lane_change_blocks, set_display_rear_slots
+
+
+def rear_slots(left, right):
+  return {f"{side}_{field}": value for side, slot in (("LR", left), ("RR", right))
+          for field, value in zip(("DETECT", "DETECT_DISTANCE", "DETECT_LATERAL"), slot, strict=True)}
+
+
+@pytest.mark.parametrize("side,prefix", [("LR", "displayRearLeft"), ("RR", "displayRearRight")])
+@pytest.mark.parametrize("raw", [248, 249, 250, 251])
+def test_display_rear_slot_sentinels_in_both_sources(side, prefix, raw):
+  valid = (3, raw * .1, 2.5)
+  empty = (0, 15., 3.)
+  slot = rear_slots(valid, empty) if side == "LR" else rear_slots(empty, valid)
+  for adrv, ccnc in ((slot, {}), ({}, slot)):
+    ret = SimpleNamespace()
+    set_display_rear_slots(ret, adrv, ccnc)
+    assert vars(ret) == ({} if raw in (249, 250) else {prefix + "Distance": raw * .1, prefix + "Lateral": 2.5})
 
 
 def inputs(distance=20.0, status=1):

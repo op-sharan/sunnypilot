@@ -23,11 +23,14 @@ from typing import Protocol
 import numpy as np
 
 from openpilot.selfdrive.alpamayo.segments import FrontImages
+from openpilot.selfdrive.alpamayo.inference import ResourceShortage, trim_startup_heap
 
 from openpilot.selfdrive.alpamayo.frontend import (CAMERAS, FRAME_SLACK_NS, FRAME_TOLERANCE_NS, OFFSETS_NS, ROLLING_PERIODS_NS, Frame, Selection, State,
                                                    Unavailable, anchor_window, ring_offsets, slot_exposures)
 
 INPUT_LIMIT = 32*1024**2
+MEMORY_RESERVE = 768*1024**2
+OUTPUT_HEADROOM = 128*1024**2
 HEADER_LIMIT = 4*1024**2
 INPUT_MAGIC = b'ALPAIN01'
 INPUT_PREFIX = struct.Struct('<8sI')
@@ -57,9 +60,13 @@ class FixedSlots:
     self.missed += 1
 
 
-def memory_ok(upcoming=0):
+def available_memory():
   memory = dict(line.split(':', 1) for line in Path('/proc/meminfo').read_text().splitlines())
-  return int(memory['MemAvailable'].split()[0])*1024-upcoming >= 768*1024**2
+  return int(memory['MemAvailable'].split()[0])*1024
+
+
+def memory_ok(upcoming=0):
+  return available_memory() >= MEMORY_RESERVE + upcoming
 
 
 def input_storage_ok(path, upcoming=0):
@@ -79,6 +86,9 @@ def shm_is_tmpfs():
 def ram_handoff():
   """Private single-slot lifetime; never fall back to a disk-backed temp directory."""
   if not input_storage_ok('/dev/shm', INPUT_LIMIT):
+    available = available_memory()
+    if available < MEMORY_RESERVE + INPUT_LIMIT:
+      raise ResourceShortage('system_ram', available, MEMORY_RESERVE + INPUT_LIMIT)
     raise RuntimeError('Shadow input requires available tmpfs and system RAM reserves')
   return tempfile.TemporaryDirectory(prefix='alpamayo-', dir='/dev/shm')
 
@@ -97,9 +107,24 @@ class InferenceAdapter(Protocol):
   def close(self) -> None: ...
 
 
+def disk_reserve(total):
+  return max((total + 9)//10, 5*1024**3)
+
+
 def storage_ok(path, upcoming=0):
   usage = shutil.disk_usage(path)
-  return usage.free-upcoming >= max(usage.total*.1, 5*1024**3)
+  return usage.free >= disk_reserve(usage.total) + upcoming
+
+
+def resource_shortage(path, upcoming_ram=0):
+  available, required = available_memory(), MEMORY_RESERVE + upcoming_ram
+  if available < required:
+    return ResourceShortage('system_ram', available, required)
+  usage = shutil.disk_usage(path)
+  required = disk_reserve(usage.total) + OUTPUT_HEADROOM
+  if usage.free < required:
+    return ResourceShortage('recording_disk', usage.free, required)
+  return None
 
 
 def private_output(path):
@@ -487,7 +512,7 @@ def live_timing(selected, worker_started_ns, output_ready_ns, slot=None):
   return result
 
 
-def load_adapter(config):
+def load_adapter(config, *, startup_path=None):
   settings = dict(config['inference'])
   if settings.pop('variant', 'selected') != 'selected':
     raise ValueError('Only the selected Alpamayo variant exists')
@@ -496,11 +521,112 @@ def load_adapter(config):
   if extra := settings.keys()-allowed:
     raise ValueError(f'Unexpected selected inference fields: {sorted(extra)}')
   settings['cache_dir'] = str(Path(config['cache']).resolve())
+  from openpilot.selfdrive.alpamayo.inference import chestnut_vram
   from openpilot.selfdrive.alpamayo.selected import ShadowAdapter
   noise = np.load(settings['initial_noise'], allow_pickle=False)
   if noise.dtype != np.float32 or noise.shape != (1, 64, 2) or np.any(noise):
     raise ValueError('lat2v requires the qualified zero initial noise')
-  return ShadowAdapter(settings)
+  def record(stage, **facts):
+    if startup_path is not None:
+      # Observability must not interrupt the active loader if the diagnostic volume fills up.
+      with contextlib.suppress(OSError, RuntimeError):
+        atomic_json(startup_path, dict(stage=stage, time_ns=time.monotonic_ns(), **facts))
+  record('loading_adapter')
+  from openpilot.selfdrive.alpamayo.inputs import prepared_input_assets, supports_prepared_inputs
+  if supports_prepared_inputs(Path(settings['checkpoint'])):
+    from openpilot.selfdrive.alpamayo.inference import verify_nvidia_source
+    from openpilot.selfdrive.alpamayo.selected.runtime import Config, environment
+    selected_config = Config(**settings)
+    environment(selected_config.cache_dir, selected_config.power_limit_w)
+    verify_nvidia_source()
+    import torch
+    torch.set_num_threads(2)
+    # The frozen adapter alone opens the GPU and checks its weights. Its loader thread receives the
+    # exact CPU objects prepared here after the tokenizer and image-processing peaks have passed.
+    with prepared_input_assets(selected_config.checkpoint):
+      adapter = ShadowAdapter(selected_config)
+  else:
+    adapter = ShadowAdapter(settings)
+  board = {'arch': adapter.manifest['arch']}
+  with contextlib.suppress(AttributeError, ValueError, OSError):
+    reported, nominal = chestnut_vram(adapter.runtime.backend.device)
+    board.update(vram_bytes=reported, nominal_vram_bytes=nominal)
+  adapter.manifest.update(board)
+  record('weights_verified', **board, weights_sha256=adapter.manifest['fp8_weights_sha256'])
+  return adapter
+
+
+def warmup_serial_chain(adapter):
+  # The author exercises the six-token block on synthetic images. A short answer can end in the first block.
+  # Reuse its actual synthetic prefill logits and rotary tensors to also exercise feeding block output back
+  # to the same captured graph, as happens on a longer answer. Keep this inside the author's warmup reset.
+  decoder = adapter.runtime.decoder
+  original = decoder.decode
+  override = vars(decoder).get('decode')
+  block_ms = []
+  def decode(logits, cos, sin, position, step, count):
+    if not block_ms and step == 0 and count == 6:
+      chained = logits
+      for offset in range(0, 24, 6):
+        start = time.monotonic()
+        chained, _ = original(chained, cos, sin, position+offset, offset, count)
+        adapter.synchronize()
+        block_ms.append(round((time.monotonic()-start)*1000, 1))
+    # Repeat the originally requested block from the unmodified prefill input. The upstream warmup
+    # receives its own tokens/KV rows; attention masks exclude later synthetic rows until overwritten.
+    return original(logits, cos, sin, position, step, count)
+  decoder.decode = decode
+  try:
+    adapter.warmup()
+  finally:
+    if override is None:
+      del decoder.decode
+    else:
+      decoder.decode = override
+  if not block_ms:
+    raise RuntimeError('lat2v synthetic warmup did not exercise serial decoding')
+  print(f'Alpamayo startup: serial chain block ms {block_ms}', file=sys.stderr, flush=True)
+
+
+def warmup_adapter(adapter):
+  """Capture every upload count for ten image inputs from two cameras using the upstream synthetic sample."""
+  trim_startup_heap()  # The tokenizer and weight loader have both finished.
+  warmup_serial_chain(adapter)
+  selected = adapter.runtime
+  inputs = selected.inputs
+  started = time.monotonic()
+  # The upstream warmup leaves CompactInputs from its last synthetic sample. For each number of
+  # missing images it owns two TinyJits: complete metadata upload and IDs-only when static data is clean.
+  # The first call executes eagerly, the second captures, and the third executes the captured graph.
+  if len(inputs.batches) != 10:
+    raise ValueError('lat2v warmup requires ten per-image upload batches')
+  warmed = 0
+  # The prefill rotary transfer is a third independent TinyJit. Changing navigation can make
+  # those tables dirty even when the image spans and cached camera uploads stay the same.
+  for _ in range(max(0, 3-inputs.rotary_transfer.cnt)):
+    inputs.rotary_dirty = True
+    inputs.upload(selected.noise, ())
+    adapter.synchronize()
+    warmed += 1
+  if inputs.rotary_transfer.cnt < 3:
+    raise RuntimeError('lat2v rotary upload capture did not finish')
+  for count in range(len(inputs.batches) + 1):
+    missing = range(count)
+    rows = sum(end - begin for begin, end, _ in inputs.batches[:count])
+    for static, slot in ((True, 2), (False, 3)):
+      calls = inputs.uploads[rows][slot].cnt if rows in inputs.uploads else 0
+      for _ in range(max(0, 3 - calls)):
+        inputs.static_dirty = static
+        inputs.upload(selected.noise, missing)
+        adapter.synchronize()
+        warmed += 1
+      if inputs.uploads[rows][slot].cnt < 3:
+        raise RuntimeError(f'lat2v upload capture did not finish for {count} exposures (static={static})')
+  # The first real sample must upload its own rotary tables, metadata and noise. Capture stores
+  # the transfer program and its buffers, not input values. No camera or token history was inserted.
+  inputs.static_dirty = inputs.rotary_dirty = True
+  elapsed = (time.monotonic() - started) * 1000
+  print(f'Alpamayo startup: captured camera uploads {warmed} calls in {elapsed:.0f} ms', file=sys.stderr, flush=True)
 
 
 def worker(config, directory, handoff):
@@ -513,36 +639,37 @@ def worker(config, directory, handoff):
   if not input_storage_ok(handoff):
     raise RuntimeError('Shadow worker requires a RAM-backed input slot')
   load_started = time.monotonic_ns()
-  from functools import partial
-  from openpilot.selfdrive.alpamayo.geometry import lens_rays
-  from openpilot.selfdrive.alpamayo.selected.camera import calibrated_image, library
-  # The lens grid and sampler binary need no exposure or live calibration. Build them before the first timed camera pair.
-  geometry_json = json.dumps(config['geometry'], sort_keys=True)
-  for camera in CAMERAS:
-    lens_rays(camera, geometry_json)
-  library(str(config['cache']))
-  sampler = partial(calibrated_image, cache_dir=config['cache'])
   segmented = config.get('retained_cpu_inputs', False)
   period_ms = config.get('period_ms', 500)
   if type(segmented) is not bool or (segmented and period_ms not in (0, 100, 250, 500)):
     raise ValueError('retained_cpu_inputs requires the free-running, 100, 250 or 500 ms worker')
-  preparer = Preparer(config['geometry'], sampler=sampler, segmented=segmented, free=period_ms == 0,
-                      period_ns=period_ms*1_000_000 if period_ms in (100, 250, 500) else 500_000_000,
-                      default_navigation=default_navigation_text(config), navigation_within_m=navigation_within(config))
   # Selected inference removes ALPAMAYO_* tuning variables during initialization.
   publish_plans = planner_mode()
-  adapter = load_adapter(config)
+  adapter = load_adapter(config, startup_path=root/'gpu-startup.json')
+  if hasattr(adapter, 'warmup'):
+    warmup_adapter(adapter)
+  gc.collect()
+  trim_startup_heap()
+  # The synthetic warmup needs no projection maps. Allocate the two grids after the GPU load, before declaring ready.
+  from openpilot.selfdrive.alpamayo.geometry import lens_rays
+  from openpilot.selfdrive.alpamayo.camera_input import calibrated_image
+  from openpilot.selfdrive.alpamayo.selected.camera import library
+  geometry_json = json.dumps(config['geometry'], sort_keys=True)
+  for camera in CAMERAS:
+    lens_rays(camera, geometry_json)
+  library(str(config['cache']))
+  preparer = Preparer(config['geometry'], sampler=functools.partial(calibrated_image, cache_dir=config['cache']),
+                      segmented=segmented, free=period_ms == 0,
+                      period_ns=period_ms*1_000_000 if period_ms in (100, 250, 500) else 500_000_000,
+                      default_navigation=default_navigation_text(config), navigation_within_m=navigation_within(config))
   if segmented and hasattr(adapter, 'encode_ahead'):
     def encode_ahead(views):
       marks['ahead_start_ns'] = time.monotonic_ns()
       adapter.encode_ahead(views, queued_inputs(views))
       marks['ahead_end_ns'] = time.monotonic_ns()
     preparer.on_current = encode_ahead
-  if hasattr(adapter, 'warmup'):
-    adapter.warmup()  # Compile every steady-state graph shape before ready; no live slot pays a mid-drive compile.
   # A full collection over the model's object graph stalls a prediction for up to ~0.9 s. Freeze the startup objects and
   # collect only young generations, after each plan is published.
-  gc.collect()
   gc.freeze()
   gc.disable()
   # Per-slot CPU work (projection, patch packing, dispatch) takes ~2.5x longer on the A55 cores 0-3.
@@ -557,6 +684,11 @@ def worker(config, directory, handoff):
           os.sched_setaffinity(int(task), big)
         except ProcessLookupError:
           pass  # the thread exited
+      # Match the Asius worker: keep USB completions off the camera core.
+      from openpilot.common.gpio import get_irqs_for_action
+      for irq in get_irqs_for_action('xhci-hcd:usb2'):
+        subprocess.run(['sudo', '-n', 'tee', f'/proc/irq/{irq}/smp_affinity_list'],
+                       input=b'5', stdout=subprocess.DEVNULL, check=False)
   early_ready = []  # (views, deadline_ns): projected by the early thread, encoded on the main thread between predictions
   lookahead = {}  # 'pair': (projected images, anchor_inputs) of the queued slot; 'identity': the last examined input file
   lookahead_lock = threading.Lock()  # held while the early thread projects a queued slot

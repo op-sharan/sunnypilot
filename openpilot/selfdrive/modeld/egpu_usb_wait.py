@@ -4,7 +4,10 @@ The pinned runtime calls USBIface.sleep after its spin window, but implements
 it as a no-op. Keep device completion/error/timeout checks intact and yield the
 CPU while the external GPU is working, without slowing modeld's dispatch.
 """
+import re
 import time
+
+from openpilot.selfdrive.modeld.egpu_events import terminal_error_line
 
 RUNTIME_SHA = '90970e01f2ba70d553294c0f9d5c6fe1678827f750705cab679a7b19b7bcb0b2'
 MD_V3_RUNTIME_SHA = 'c7c58622652231359ecea1a4253b63e157d002242bf596ede1b853f941f937ac'
@@ -13,6 +16,18 @@ LIGHT_SPEED_2_RUNTIME_SHA = '96c6ecc92fe5085096cddb4a0683e10d5ed5c8693184af301cd
 VERIFIED_USB_RUNTIMES = frozenset((RUNTIME_SHA, MD_V3_RUNTIME_SHA, LIGHT_SPEED_RUNTIME_SHA, LIGHT_SPEED_2_RUNTIME_SHA))
 SPIN_MS = 1
 SLEEP_SECONDS = .0002
+
+
+def usb_link_error(detail: str, runtime_sha256: str | None) -> bool:
+  # Only these USB runtimes bind AMD.error_state to the link's error word.
+  # -1 is an I/O error or short transfer; +1 is the asynchronous transfer error.
+  return (isinstance(runtime_sha256, str) and runtime_sha256 in VERIFIED_USB_RUNTIMES and
+          re.fullmatch(r'(?:RuntimeError: )?AMD(?::[0-9]+)? failed with -?1', terminal_error_line(detail)) is not None)
+
+
+def usb_transfer_timeout(detail: str, runtime_sha256: str | None) -> bool:
+  return (isinstance(runtime_sha256, str) and runtime_sha256 in VERIFIED_USB_RUNTIMES and
+          re.fullmatch(r'(?:RuntimeError: )?AMD(?::[0-9]+)? failed with -7', terminal_error_line(detail)) is not None)
 
 
 def usb_sleep(self, timeout):

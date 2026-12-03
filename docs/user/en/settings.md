@@ -2,6 +2,8 @@
 
 [한국어](../ko/settings.md)
 
+Open **Downloaded models** in the device model selector or the web model manager to see each download's size. Park and confirm a model name to delete its local files. The list marks models used by this boot, the next boot or a fallback as reserved.
+
 ## C3X and C4 driving controls
 
 **Driving → Start & Auto → Daily driving → Cruise speed planner** takes effect on the next drive with openpilot longitudinal control. Use **0** for the existing planner, **1** for sunnypilot release-mici cruise with the vehicle's radar/vision lead estimates, or **2** for the same cruise planner with camera leads. The factory radar remains available for display in mode 2. Modes 1 and 2 plan the set speed and both leads together. In Experimental Mode, DEC selects cruise following on a clear road and blends in the camera model when a scene calls for slowing. With DEC off, Experimental Mode continuously considers model braking. A distant slower vehicle can still constrain speed. **Vehicle details → Driving plan** shows the active profile, mode and speed constraint.
@@ -256,6 +258,8 @@ Volkswagen's separate `SET` button sets current speed and `RES` restores the pre
 | Advanced torque, search only | `NNFF` | Neural-network feedforward for torque steering |
 | Steering limits | `CustomSteerMax`, `LowSpeedSteerReserve`, `CustomSteerDeltaUp`, `CustomSteerDeltaDown`, `CustomSteerDeltaUpLC`, `CustomSteerDeltaDownLC` | Maximum torque and torque-rate limits |
 
+A current blind-spot warning on the requested side holds a lane change at every `LaneChangeBsd` setting. A supported corner radar, when enabled, also needs 0.3 seconds of fresh scans showing that side clear. After the warning ends, `-1` skips the BSD hold, `0` allows a same-direction steering-torque retry during the hold, and `1` waits until it clears. [Lane-change settings](lane-change.md#lanechangebsd--vehicle-bsd-handling)
+
 If the saved `LatSuspendAngleDeg` value is missing, unreadable, or nonpositive, lateral control uses the last positive value it read. At startup it uses the registered default of 300° until it reads a positive setting.
 
 **EV6 HDA2 on the ADAS ECU (torque steering)** uses the taco2 speed bands on this branch. The torque scale is 384 CAN units below 11 m/s (39.6 km/h) and 330 at or above it. A smaller positive `CustomSteerMax` caps the scale. The normal and lane-change rise settings can reduce the 2-unit limit per 10 ms. Withdrawal is fixed at 3 units per 10 ms, including across the speed boundary. At a sustained absolute wheel angle of at least 85°, the ECU gets 89 requested frames followed by 2 frames with the request bit cleared. This timing stays fixed with any saved `MaxAngleFrames`. The speed bands and rates also apply with `HkgPhase1Assist` or `LowSpeedSteerReserve` enabled. Steering response records and the existing cluster displays remain available. The band values describe torque commands. The resulting wheel angle depends on the vehicle and driving conditions.
@@ -331,7 +335,7 @@ These settings describe the car, harness, and device hardware configuration. Do 
 
 The default stored value of `MaxAngleFrames` is 89. On the 2024 Kia Sorento with camera SCC and torque steering, the effective range is 92–94 host frames because the factory camera forwards slightly fewer frames per second. The controller applies this range automatically even with low-speed assist off. Other Hyundai and Kia torque steering configurations keep the 89-frame minimum. Missing or invalid settings retain the last valid interval. The two-frame request pause still applies.
 
-On the 2024 Kia Sorento, low-speed steering assistance builds torque at the factory rate when the torque reserve is enabled, including through Phase 1 Assist. The reserve can still supply the requested torque as it builds. A steering fault reported by the vehicle suspends assistance.
+On the 2024 Kia Sorento and torque-steering EV6 HDA2 with Camera SCC, the controller increases torque by at most 2 CAN units per 10 ms when the low-speed torque reserve is enabled, including through Phase 1 Assist. The reserve can still supply the requested torque as it builds. A steering fault reported by the vehicle suspends assistance.
 
 > [!CAUTION]
 > Incorrect `HyundaiCameraSCC`, `CanfdHDA2`, `EnableRadarTracks`, `CarrotRadarMode`, `CarrotRadarCutInSensitivity`, or `SpeedFromPCM` values can change vehicle identification, SCC, radar, or longitudinal behavior. Confirm the vehicle, model year, HDA generation, harness location, and whether stock ACC is retained.
@@ -602,13 +606,19 @@ Open Device → FormosaLink (C3X) or Settings → FormosaLink (C4) for independe
 
 ## Low-speed radar and lat2v
 
-Interrupted lat2v installation resumes the pinned runtime and dependency downloads the next time the C4 is offroad. If left-turn, right-turn or straight samples are missing, the selector shows which recordings are needed. The C4 retries after new completed road and wide-camera recordings become available. **Export lat2v diagnostics** shows the installed package, parked GPU replay result and recent driving model output when available.
+While lat2v loads on C4, extra camera classifications in the 3D view pause to free system RAM. If RAM or recording disk space reaches its reserve, lat2v waits before retrying. The cockpit shows which resource triggered the stop when the device recorded that information.
 
-The active model can change to a fallback during a drive. The current model reading identifies the latest valid driving output, while the boot settings show the saved choices. If a software update requires a previously selected lat2v package to qualify again, the C4 queues verification automatically. Keep the C4 powered after switching off the ignition so preparation can resume.
+The Chestnut USB bridge can stay connected after the GPU loses 12 V power. Before scanning recordings, parked lat2v replay checks the supply when telemetry is available. If the voltage is low or a power fault is present, the downloaded diagnostics include the measurement and its timestamp under `parked_replay_power`.
 
-LowSpeedRadarGuard adds the low-speed longitudinal and turn-request limits described in the [radar guide](radar.md). On a comma four with an 8 or 16 GiB gfx1200 Chestnut, **lat2v (Nvidia)** can run parked hardware replay. After a model update, a previously failed VRAM check is retried when the device reboots and parking conditions are met. A successful replay saves lat2v for the next boot. See the [port and qualification procedure](../../../openpilot/selfdrive/alpamayo/README.md).
+**lat2v ready · waiting to switch** means the external model has produced usable plans continuously for three seconds. While steering or cruise assistance is engaged, the internal model continues to supply the driving action. Both must be inactive and the plans must still be valid for the handoff. If the device asks you to take over, take control. Once parked, download diagnostics from the lat2v card to see the last worker attempt, the name and exit code of any expected process found stopped, and recent saved process exits. A missing current model sample is reported as `null`.
 
-Select **lat2v (Nvidia)** once under **Large model · eGPU** on the parked C4 or in Carrot Web. The C4 keeps the download and the choice if the network, settings screen or eGPU disconnects. With a vehicle-powered Chestnut, park in P, disengage assistance and enable **Forced offroad** in Device settings. Keep the C4 and Chestnut powered while verification runs. Leaving Park suspends preparation. An installation already verified on this C4 is saved immediately. Choose **Prefer external large model** and restart the parked device once after it shows **Saved for next boot**. A late USB connection can become active after stable predictions while both control axes are idle. Check **Model producing driving predictions** for the model actually in use.
+Select **lat2v (Nvidia)** under **Large model · eGPU** on the parked C4 or in Carrot Web. The C4 can download and check the pinned runtime, weights and published RX 9060 graphs while the Chestnut is disconnected. Downloads resume offroad. **Next boot** means the files are prepared and the selection is saved. Keep **Prefer external large model** selected and restart the C4 once. No recorded drive or parked replay is required.
+
+If lat2v was selected before the C4 booted, the C4 remembers that choice while it prepares the package. A drive started before the package is ready uses the internal model. Once preparation finishes while parked, the next drive can start lat2v on the same boot.
+
+Onroad, a powered 5 Gbps Chestnut with an 8 or 16 GiB gfx1200 GPU starts the selected model automatically, including after a late USB connection. The live worker checks the board, loads the weights and warms up. Stable, recent predictions and inactive controls are required to switch from the local model. **Export lat2v diagnostics** reports installed files, bridge speed and current output independently of any recorded replay.
+
+The [lat2v guide](../../../openpilot/selfdrive/alpamayo/README.md) describes selection and fallback. LowSpeedRadarGuard adds the low-speed longitudinal and turn-request limits described in the [radar guide](radar.md).
 
 ### Sorento ccNC signs and speed limits
 

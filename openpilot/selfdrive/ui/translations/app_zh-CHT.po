@@ -2117,6 +2117,9 @@ msgstr "外接 GPU 須重啟"
 msgid "eGPU ERROR"
 msgstr "外接 GPU 錯誤"
 
+msgid "lat2v unavailable"
+msgstr "lat2v 尚無可用軌跡"
+
 msgid "CAN Error: Enable CameraSCC"
 msgstr "CAN 錯誤：請啟用 CameraSCC"
 
@@ -2887,6 +2890,21 @@ msgstr "已下載，等待接上已供電的 5 Gbps Chestnut"
 msgid "Verifying on eGPU"
 msgstr "正在 eGPU 上驗證模型"
 
+msgid "Checking paired recordings"
+msgstr "正在檢查雙鏡頭錄影"
+
+msgid "Loading model on eGPU"
+msgstr "正在將模型載入 eGPU"
+
+msgid "Warming up GPU inference"
+msgstr "正在預熱 GPU 推理"
+
+msgid "Checking recorded trajectories"
+msgstr "正在比對錄影中的行駛軌跡"
+
+msgid "Finishing GPU replay"
+msgstr "正在完成 GPU 回放驗證"
+
 #: openpilot/selfdrive/ui/lib/model_choices.py
 msgid "Verification failed · select to retry"
 msgstr "模型驗證失敗，點選可重試"
@@ -3106,3 +3124,31 @@ msgstr "導航建議走右側出口"
 #: openpilot/selfdrive/ui/driving_intent.py
 msgid "Navigation: approaching destination"
 msgstr "導航即將抵達目的地"
+
+#: openpilot/selfdrive/ui/onroad/reality_scene.py
+msgid "van"
+msgstr "廂型車"
+
+#: openpilot/selfdrive/ui/lib/model_choices.py
+msgid "Downloaded models"
+msgstr "已下載的模型"
+
+#: openpilot/selfdrive/ui/lib/model_choices.py
+msgid "Back to model selection"
+msgstr "返回模型選擇"
+
+#: openpilot/selfdrive/ui/lib/model_choices.py
+msgid "Reading downloads…"
+msgstr "正在讀取已下載模型…"
+
+#: openpilot/selfdrive/ui/lib/model_choices.py
+msgid "Delete download"
+msgstr "刪除下載檔"
+
+#: openpilot/selfdrive/ui/lib/model_choices.py
+msgid "In use or reserved"
+msgstr "使用中或已保留"
+
+#: openpilot/selfdrive/ui/lib/model_choices.py
+msgid "Could not manage downloads"
+msgstr "管理下載檔失敗"

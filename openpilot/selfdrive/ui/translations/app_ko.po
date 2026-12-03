@@ -2201,6 +2201,45 @@ msgstr "다운로드 완료 · 전원이 켜진 5 Gbps Chestnut 연결 대기 �
 msgid "Verifying on eGPU"
 msgstr "eGPU에서 모델 검증 중"
 
+msgid "Checking paired recordings"
+msgstr "두 카메라 녹화 확인 중"
+
+msgid "Loading model on eGPU"
+msgstr "eGPU에 모델 로드 중"
+
+msgid "Warming up GPU inference"
+msgstr "GPU 추론 예열 중"
+
+msgid "Checking recorded trajectories"
+msgstr "녹화된 주행 궤적 비교 중"
+
+msgid "Finishing GPU replay"
+msgstr "GPU 재생 검증 마무리 중"
+
 #: openpilot/selfdrive/ui/lib/model_choices.py
 msgid "Verification failed · select to retry"
 msgstr "검증 실패 · 선택하여 다시 시도"
+
+#: openpilot/selfdrive/ui/lib/model_choices.py
+msgid "Downloaded models"
+msgstr "다운로드한 모델"
+
+#: openpilot/selfdrive/ui/lib/model_choices.py
+msgid "Back to model selection"
+msgstr "모델 선택으로 돌아가기"
+
+#: openpilot/selfdrive/ui/lib/model_choices.py
+msgid "Reading downloads…"
+msgstr "다운로드한 모델 확인 중…"
+
+#: openpilot/selfdrive/ui/lib/model_choices.py
+msgid "Delete download"
+msgstr "다운로드 삭제"
+
+#: openpilot/selfdrive/ui/lib/model_choices.py
+msgid "In use or reserved"
+msgstr "사용 중 또는 예약됨"
+
+#: openpilot/selfdrive/ui/lib/model_choices.py
+msgid "Could not manage downloads"
+msgstr "다운로드 관리 실패"
